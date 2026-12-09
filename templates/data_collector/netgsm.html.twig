@@ -1,0 +1,204 @@
+{% extends '@WebProfiler/Profiler/layout.html.twig' %}
+
+{% block netgsm_collector_svg %}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z"/></svg>{% endblock %}
+
+{% block toolbar %}
+    {% set liveux_hub_active = (profile is defined and profile and profile.hasCollector('liveux')) or (templates is defined and templates.liveux is defined) %}
+    {% if not liveux_hub_active %}
+        {% set status_color = collector.errorCount > 0 ? 'red' : (collector.requestCount > 0 ? 'green' : '') %}
+        {% set icon %}
+            {{ block('netgsm_collector_svg') }}
+            <span class="sf-toolbar-value">{{ collector.requestCount }}</span>
+            <span class="sf-toolbar-label">Netgsm</span>
+        {% endset %}
+
+        {% set text %}
+            <div class="sf-toolbar-info-piece">
+                <b>LiveUX Netgsm</b>
+                <span>v{{ collector.version }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>API Calls</b>
+                <span class="sf-toolbar-status">{{ collector.requestCount }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Errors</b>
+                <span class="sf-toolbar-status {{ collector.errorCount > 0 ? 'sf-toolbar-status-red' : '' }}">{{ collector.errorCount }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Total Time</b>
+                <span>{{ collector.totalDurationMs|number_format(2) }} ms</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Accounts</b>
+                <span class="sf-toolbar-status">{{ collector.accounts|length }}</span>
+            </div>
+        {% endset %}
+
+        {{ include('@WebProfiler/Profiler/toolbar_item.html.twig', { link: true, status: status_color }) }}
+    {% endif %}
+{% endblock %}
+
+{% block menu %}
+    {% set liveux_hub_active = (profile is defined and profile and profile.hasCollector('liveux')) or (templates is defined and templates.liveux is defined) %}
+    {% if not liveux_hub_active %}
+        <span class="label {{ collector.errorCount > 0 ? 'label-status-error' : '' }}">
+            <span class="icon">
+                {{ block('netgsm_collector_svg') }}
+            </span>
+            <strong>LiveUX Netgsm</strong>
+            {% if collector.requestCount > 0 %}
+                <span class="count">
+                    <span>{{ collector.requestCount }}</span>
+                </span>
+            {% endif %}
+        </span>
+    {% endif %}
+{% endblock %}
+
+{% block panel %}
+    <h2>LiveUX NetgsmBundle v{{ collector.version }} — API Telemetry</h2>
+
+    <div class="metrics">
+        <div class="metric">
+            <span class="value">{{ collector.requestCount }}</span>
+            <span class="label">API Requests</span>
+        </div>
+        <div class="metric">
+            <span class="value">{{ collector.errorCount }}</span>
+            <span class="label">Failed Requests</span>
+        </div>
+        <div class="metric">
+            <span class="value">{{ collector.totalDurationMs|number_format(2) }} <span class="unit">ms</span></span>
+            <span class="label">Total Latency</span>
+        </div>
+        <div class="metric">
+            <span class="value">{{ collector.accounts|length }}</span>
+            <span class="label">Accounts</span>
+        </div>
+        <div class="metric">
+            <span class="value">{{ collector.webhooksEnabled ? 'ON' : 'OFF' }}</span>
+            <span class="label">Webhooks Controller</span>
+        </div>
+    </div>
+
+    <h3>API Requests ({{ collector.requestCount }})</h3>
+    {% if collector.droppedCount > 0 %}
+        <div class="card-block">
+            <span class="badge status-warning">Truncated</span>
+            Showing the most recent {{ collector.requests|length }} requests ({{ collector.droppedCount }} earlier entries evicted from the bounded in-memory buffer; totals above include all {{ collector.requestCount }} requests).
+        </div>
+    {% endif %}
+    {% if collector.requests is empty %}
+        <div class="empty">
+            <p>No Netgsm API requests were executed during this HTTP request.</p>
+        </div>
+    {% else %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Account</th>
+                    <th>Mode</th>
+                    <th>Endpoint</th>
+                    <th>HTTP</th>
+                    <th>Latency</th>
+                    <th>Job / Request ID</th>
+                    <th>Details</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% set json_flags = constant('JSON_UNESCAPED_UNICODE') b-or constant('JSON_INVALID_UTF8_SUBSTITUTE') %}
+                {% for req in collector.requests %}
+                    <tr class="{{ req.successful ? '' : 'status-error' }}">
+                        <td><code>{{ req.occurredAt }}</code></td>
+                        <td><code>{{ req.account }}</code></td>
+                        <td>
+                            <span class="badge {{ req.sandbox ? 'status-warning' : 'status-success' }}">
+                                {{ req.sandbox ? 'SANDBOX' : 'LIVE' }}
+                            </span>
+                        </td>
+                        <td><code>[{{ req.api }}] {{ req.method }} {{ req.endpoint }}</code></td>
+                        <td>
+                            <span class="badge {{ req.successful ? 'status-success' : 'status-error' }}">
+                                {{ req.statusCode }}
+                            </span>
+                        </td>
+                        <td>{{ req.durationMs|number_format(2) }} ms</td>
+                        <td>
+                            {% if req.jobId is not null and req.jobId != '' %}
+                                <div><small>jobId:</small> <code>{{ req.jobId }}</code></div>
+                            {% endif %}
+                            {% if req.requestId is not null and req.requestId != '' %}
+                                <div><small>requestId:</small> <code>{{ req.requestId }}</code></div>
+                            {% endif %}
+                            {% if (req.jobId is null or req.jobId == '') and (req.requestId is null or req.requestId == '') %}
+                                —
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if (req.errorCode is not null and req.errorCode != '') or (req.errorMessage is not null and req.errorMessage != '') %}
+                                <div class="text-danger"><strong>{{ req.errorCode }}</strong> {{ req.errorMessage }}</div>
+                            {% endif %}
+                            {% if req.responseSummary is not empty %}
+                                <pre style="margin:0; font-size:11px; white-space:pre-wrap;">{{ req.responseSummary|json_encode(json_flags) }}</pre>
+                            {% endif %}
+                            {% if req.rateLimit %}
+                                <div><small>RateLimit: {{ req.rateLimit.remaining ?? '?' }}/{{ req.rateLimit.limit ?? '?' }}{% if req.rateLimit.retryAfterSeconds is not null %} (retry-after {{ req.rateLimit.retryAfterSeconds }}s){% endif %}</small></div>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% endif %}
+
+    <h3>Configured Accounts ({{ collector.accounts|length }})</h3>
+    {% if collector.accounts is empty %}
+        <div class="empty">
+            {% if collector.dynamicProvider %}
+                <p>Dynamic <code>AccountConfigProviderInterface</code> is active. Account profiles are inspected lazily on requests that invoke Netgsm APIs to avoid extra database queries on unrelated pages.</p>
+            {% else %}
+                <p>No accounts configured under <code>liveux_netgsm.accounts</code>.</p>
+            {% endif %}
+        </div>
+    {% else %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Account</th>
+                    <th>Environment</th>
+                    <th>Auth Mode</th>
+                    <th>Default Sender</th>
+                    <th>Encoding</th>
+                    <th>IYS Filter</th>
+                    <th>Enterprise OTP</th>
+                    <th>SMS Base URL</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for acc in collector.accounts %}
+                    <tr>
+                        <td>
+                            <code>{{ acc.name }}</code>
+                            {% if acc.isDefault %}
+                                <span class="badge status-info">default</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <span class="badge {{ acc.sandbox ? 'status-warning' : 'status-success' }}">
+                                {{ acc.sandbox ? 'SANDBOX' : 'LIVE' }}
+                            </span>
+                        </td>
+                        <td><code>{{ acc.authMode }}</code></td>
+                        <td><code>{{ acc.defaultSender ?? '—' }}</code></td>
+                        <td><code>{{ acc.defaultEncoding }}</code></td>
+                        <td><code>{{ acc.defaultIysFilter }}</code></td>
+                        <td>{{ acc.enterpriseOtp ? 'Yes' : 'No' }}</td>
+                        <td><code>{{ acc.smsBaseUrl }}</code></td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% endif %}
+{% endblock %}

@@ -1,0 +1,27 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LiveUX\NetgsmBundle\Enum;
+
+/**
+ * Machine-readable error codes returned in Netgsm SMS API v3 `ApiError` responses.
+ */
+enum ApiErrorCode: string
+{
+    case UNAUTHENTICATED = 'UNAUTHENTICATED';
+    case SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE';
+    case FORBIDDEN = 'FORBIDDEN';
+    case E_SIGNATURE_REQUIRED = 'E_SIGNATURE_REQUIRED';
+    case ALREADY_EXISTS = 'ALREADY_EXISTS';
+    case NOT_FOUND = 'NOT_FOUND';
+    case INVALID_REQUEST = 'INVALID_REQUEST';
+    case INVALID_SEND_WINDOW = 'INVALID_SEND_WINDOW';
+    case REJECTED_HEADER = 'REJECTED_HEADER';
+    case REJECTED_IYS = 'REJECTED_IYS';
+    case NO_DELIVERABLE_MESSAGES = 'NO_DELIVERABLE_MESSAGES';
+    case INSUFFICIENT_CREDIT = 'INSUFFICIENT_CREDIT';
+    case RATE_LIMITED = 'RATE_LIMITED';
+    case QUEUE_UNCONFIRMED = 'QUEUE_UNCONFIRMED';
+    case INTERNAL_ERROR = 'INTERNAL_ERROR';
+}

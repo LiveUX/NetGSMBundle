@@ -1,0 +1,108 @@
+{
+    "name": "liveux/netgsm-bundle",
+    "description": "Complete Symfony bundle for all Netgsm APIs (Auth v3, SMS v3 + Sandbox, IYS v1, WhatsApp v1, Voice Message, Fax & Landline) with multi-account support, Lock-safe Bearer token caching, Webhooks, Notifier, Messenger, Web Profiler & CLI tools.",
+    "type": "symfony-bundle",
+    "license": "MIT",
+    "homepage": "https://github.com/LiveUX/NetGSMBundle",
+    "support": {
+        "issues": "https://github.com/LiveUX/NetGSMBundle/issues",
+        "source": "https://github.com/LiveUX/NetGSMBundle",
+        "docs": "https://liveux.github.io/NetGSMBundle/"
+    },
+    "keywords": [
+        "symfony",
+        "symfony-bundle",
+        "netgsm",
+        "netgsm-sms",
+        "netgsm-v3",
+        "sms",
+        "otp",
+        "iys",
+        "whatsapp",
+        "voice-message",
+        "fax",
+        "landline",
+        "turkey",
+        "notifier",
+        "messenger",
+        "webhook",
+        "liveux"
+    ],
+    "authors": [
+        {
+            "name": "LiveUX Contributors",
+            "homepage": "https://github.com/LiveUX"
+        }
+    ],
+    "require": {
+        "php": ">=8.3",
+        "ext-libxml": "*",
+        "ext-simplexml": "*",
+        "psr/cache": "^3.0",
+        "psr/clock": "^1.0",
+        "psr/log": "^3.0",
+        "symfony/config": "^6.4|^7.2|^8.0",
+        "symfony/dependency-injection": "^6.4|^7.2|^8.0",
+        "symfony/event-dispatcher": "^6.4|^7.2|^8.0",
+        "symfony/event-dispatcher-contracts": "^3.0",
+        "symfony/framework-bundle": "^6.4|^7.2|^8.0",
+        "symfony/http-client": "^6.4|^7.2|^8.0",
+        "symfony/http-client-contracts": "^3.5",
+        "symfony/http-foundation": "^6.4|^7.2|^8.0",
+        "symfony/http-kernel": "^6.4|^7.2|^8.0",
+        "symfony/polyfill-ctype": "^1.28",
+        "symfony/polyfill-mbstring": "^1.28",
+        "symfony/routing": "^6.4|^7.2|^8.0",
+        "symfony/service-contracts": "^3.0"
+    },
+    "suggest": {
+        "symfony/clock": "Recommended for deterministic time handling and testing",
+        "symfony/console": "Recommended for CLI tools (liveux:netgsm:doctor, balance, senders, send, report, templates, blacklist, webhooks, iys-search)",
+        "symfony/lock": "Recommended for distributed token refresh coordination across multi-worker or multi-server deployments",
+        "symfony/messenger": "Optional asynchronous SMS, OTP, and template dispatch messages and handlers",
+        "symfony/notifier": "Optional Symfony Notifier bridge (netgsm:// DSN for TexterInterface)",
+        "symfony/twig-bundle": "Required to render the Symfony Web Profiler Netgsm panel",
+        "symfony/web-profiler-bundle": "Optional Symfony Debug Toolbar & Profiler telemetry panel for Netgsm API calls"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.64",
+        "phpstan/phpstan": "^2.0",
+        "phpunit/phpunit": "^11.0|^12.0|^13.0",
+        "symfony/cache": "^6.4|^7.2|^8.0",
+        "symfony/clock": "^6.4|^7.2|^8.0",
+        "symfony/console": "^6.4|^7.2|^8.0",
+        "symfony/lock": "^6.4|^7.2|^8.0",
+        "symfony/messenger": "^6.4|^7.2|^8.0",
+        "symfony/notifier": "^6.4|^7.2|^8.0",
+        "symfony/twig-bundle": "^6.4|^7.2|^8.0",
+        "symfony/web-profiler-bundle": "^6.4|^7.2|^8.0",
+        "symfony/yaml": "^6.4|^7.2|^8.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "LiveUX\\NetgsmBundle\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "LiveUX\\NetgsmBundle\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "test:sandbox": "phpunit --testsuite sandbox",
+        "stan": "phpstan analyse --configuration=phpstan.dist.neon --memory-limit=512M",
+        "cs:check": "php-cs-fixer fix --dry-run --diff --config=.php-cs-fixer.dist.php",
+        "cs:fix": "php-cs-fixer fix --config=.php-cs-fixer.dist.php",
+        "qa": [
+            "@composer validate --strict",
+            "@cs:check",
+            "@stan",
+            "@test"
+        ]
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable"
+}
