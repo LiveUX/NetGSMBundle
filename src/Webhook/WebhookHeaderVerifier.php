@@ -6,14 +6,16 @@ namespace LiveUX\NetgsmBundle\Webhook;
 
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Exception\WebhookAuthenticationException;
+use SensitiveParameter;
 use Symfony\Component\HttpFoundation\Request;
 
 /**
  * Verifies the custom authentication secret configured for Netgsm webhook callbacks
- * using constant-time `hash_equals()`.
+ * using constant-length HMAC comparison (`hash_hmac` + `hash_equals`) so neither content
+ * nor secret length leaks via timing side-channels.
  *
  * Supports two formats:
- * - `"Header-Name: secret-value"` — verifies an incoming HTTP header (recommended for SMS v3 & WhatsApp webhooks)
+ * - `"Header-Name: secret-value"` — verifies an incoming HTTP header (recommended for SMS v3, IYS & WhatsApp webhooks)
  * - `"query:param=secret-value"` — verifies a single incoming URL query parameter (ideal for URL-only callbacks such as Voice Message `<url>`)
  *
  * Operates fail-closed by default: missing/blank expected secrets are rejected with
@@ -21,18 +23,68 @@ use Symfony\Component\HttpFoundation\Request;
  */
 final class WebhookHeaderVerifier
 {
-    private const string RFC_HEADER_NAME_PATTERN = '/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+\z/';
+    public const string RFC_HEADER_NAME_PATTERN = '/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+\z/';
+
+    /**
+     * Ambient HTTP transport/routing headers that must never be used as a shared webhook secret header
+     * (`Authorization` is intentionally permitted for `Authorization: Bearer <secret>` setups).
+     *
+     * @var array<string, true>
+     */
+    public const array FORBIDDEN_AUTH_HEADERS = [
+        'accept' => true,
+        'accept-charset' => true,
+        'accept-encoding' => true,
+        'accept-language' => true,
+        'cache-control' => true,
+        'connection' => true,
+        'content-encoding' => true,
+        'content-length' => true,
+        'content-type' => true,
+        'cookie' => true,
+        'date' => true,
+        'expect' => true,
+        'forwarded' => true,
+        'host' => true,
+        'keep-alive' => true,
+        'origin' => true,
+        'pragma' => true,
+        'range' => true,
+        'referer' => true,
+        'te' => true,
+        'trailer' => true,
+        'transfer-encoding' => true,
+        'upgrade' => true,
+        'user-agent' => true,
+        'via' => true,
+        'x-forwarded-for' => true,
+        'x-forwarded-host' => true,
+        'x-forwarded-port' => true,
+        'x-forwarded-proto' => true,
+        'x-real-ip' => true,
+    ];
+
     private const string QUERY_PARAM_NAME_PATTERN = '/^[A-Za-z0-9._-]+\z/';
+    private const int MAX_HEADER_VALUE_BYTES = 4096;
+    private const int MAX_RAW_QUERY_BYTES = 4096;
+    private const int MAX_QUERY_PAIRS = 64;
+    private const int MAX_CACHED_DIGESTS = 16;
+
+    private ?string $hmacKey = null;
+
+    /** @var array<string, string> */
+    private array $expectedDigestCache = [];
 
     /**
      * Validates an incoming webhook HTTP request against a configured `"Header-Name: expected-value"`
      * or `"query:param=expected-value"` line.
      *
      * @throws ConfigurationException         when the expected secret is missing (and unauthenticated mode is off) or malformed
-     * @throws WebhookAuthenticationException when the incoming header/query token is missing, duplicated, or mismatched
+     * @throws WebhookAuthenticationException when the incoming header/query token is missing, duplicated, oversized, or mismatched
      */
     public function verify(
         Request $request,
+        #[SensitiveParameter]
         ?string $expectedHeaderLine,
         bool $allowUnauthenticated = false,
     ): void {
@@ -55,8 +107,9 @@ final class WebhookHeaderVerifier
 
         $headerName = trim(substr($expectedHeaderLine, 0, $colonPos));
         $expectedValue = trim(substr($expectedHeaderLine, $colonPos + 1));
+        $lowerHeaderName = strtolower($headerName);
 
-        if (strtolower($headerName) === 'query') {
+        if ($lowerHeaderName === 'query') {
             $this->verifyQueryParameter($request, $expectedValue);
 
             return;
@@ -66,14 +119,25 @@ final class WebhookHeaderVerifier
             throw new ConfigurationException('Configured Netgsm webhook header must use a valid RFC 9110 header token name and non-empty value.');
         }
 
+        if (isset(self::FORBIDDEN_AUTH_HEADERS[$lowerHeaderName])) {
+            throw new ConfigurationException(sprintf('Ambient HTTP header "%s" cannot be used as a Netgsm webhook authentication secret header.', $headerName));
+        }
+
         $values = $request->headers->all($headerName);
-        if (count($values) !== 1 || !is_string($values[0]) || !hash_equals($expectedValue, trim($values[0], " \t"))) {
+        if (count($values) !== 1 || !is_string($values[0]) || strlen($values[0]) > self::MAX_HEADER_VALUE_BYTES) {
+            throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook failed authentication for header "%s".', $headerName));
+        }
+
+        if (!$this->timingSafeEquals($expectedValue, trim($values[0], " \t"))) {
             throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook failed authentication for header "%s".', $headerName));
         }
     }
 
-    private function verifyQueryParameter(Request $request, string $spec): void
-    {
+    private function verifyQueryParameter(
+        Request $request,
+        #[SensitiveParameter]
+        string $spec,
+    ): void {
         $equalsPos = strpos($spec, '=');
         if ($equalsPos === false || $equalsPos === 0) {
             throw new ConfigurationException('Configured Netgsm webhook query secret must use the "query:param=value" format.');
@@ -87,15 +151,39 @@ final class WebhookHeaderVerifier
         }
 
         $rawQuery = $this->resolveRawQueryString($request);
-        if ($rawQuery !== null) {
-            $actual = $this->extractSingleRawQueryParam($rawQuery, $paramName);
-        } else {
-            $actual = $this->extractFromParsedQueryBag($request, $paramName);
-        }
+        $actual = $rawQuery !== null
+            ? $this->extractSingleRawQueryParam($rawQuery, $paramName)
+            : $this->extractFromParsedQueryBag($request, $paramName);
 
-        if ($actual === null || !hash_equals($expectedSecret, $actual)) {
+        if ($actual === null || strlen($actual) > self::MAX_HEADER_VALUE_BYTES || !$this->timingSafeEquals($expectedSecret, $actual)) {
             throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook failed authentication for query parameter "%s".', $paramName));
         }
+    }
+
+    /**
+     * Constant-length HMAC comparison preventing secret length leakage without per-request CSPRNG syscalls.
+     */
+    private function timingSafeEquals(
+        #[SensitiveParameter]
+        string $expected,
+        #[SensitiveParameter]
+        string $actual,
+    ): bool {
+        $key = $this->hmacKey ??= random_bytes(32);
+
+        $expectedDigest = $this->expectedDigestCache[$expected] ?? null;
+        if ($expectedDigest === null) {
+            $expectedDigest = hash_hmac('sha256', $expected, $key, true);
+            if (count($this->expectedDigestCache) >= self::MAX_CACHED_DIGESTS) {
+                unset($this->expectedDigestCache[array_key_first($this->expectedDigestCache)]);
+            }
+            $this->expectedDigestCache[$expected] = $expectedDigest;
+        }
+
+        return hash_equals(
+            $expectedDigest,
+            hash_hmac('sha256', $actual, $key, true),
+        );
     }
 
     private function resolveRawQueryString(Request $request): ?string
@@ -110,14 +198,26 @@ final class WebhookHeaderVerifier
             return null;
         }
 
-        $uriQuery = parse_url($requestUri, \PHP_URL_QUERY);
+        // Direct '?' / '#' slicing avoids PHP parse_url() returning false on triple-slash URIs (e.g. "///path?token=a&token=b").
+        $qPos = strpos($requestUri, '?');
+        if ($qPos === false) {
+            return null;
+        }
 
-        return is_string($uriQuery) && $uriQuery !== '' ? $uriQuery : null;
+        $slice = substr($requestUri, $qPos + 1);
+        $hashPos = strpos($slice, '#');
+        $uriQuery = $hashPos === false ? $slice : substr($slice, 0, $hashPos);
+
+        return $uriQuery !== '' ? $uriQuery : null;
     }
 
     private function extractFromParsedQueryBag(Request $request, string $paramName): ?string
     {
         $allQuery = $request->query->all();
+        if (count($allQuery) > self::MAX_QUERY_PAIRS) {
+            throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook query exceeded maximum parameter count (%d).', self::MAX_QUERY_PAIRS));
+        }
+
         $targetMangled = $this->phpMangleParamName($paramName);
 
         foreach (array_keys($allQuery) as $rawKey) {
@@ -138,10 +238,19 @@ final class WebhookHeaderVerifier
 
     private function extractSingleRawQueryParam(string $rawQuery, string $paramName): ?string
     {
+        if (strlen($rawQuery) > self::MAX_RAW_QUERY_BYTES) {
+            throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook query string exceeded %d bytes.', self::MAX_RAW_QUERY_BYTES));
+        }
+
+        $pairs = preg_split('/[&;]/', $rawQuery, self::MAX_QUERY_PAIRS + 2);
+        if (!is_array($pairs) || count($pairs) > self::MAX_QUERY_PAIRS) {
+            throw new WebhookAuthenticationException(sprintf('Incoming Netgsm webhook query exceeded maximum parameter count (%d).', self::MAX_QUERY_PAIRS));
+        }
+
         $targetMangled = $this->phpMangleParamName($paramName);
         $matches = [];
 
-        foreach (explode('&', $rawQuery) as $pair) {
+        foreach ($pairs as $pair) {
             if ($pair === '') {
                 continue;
             }

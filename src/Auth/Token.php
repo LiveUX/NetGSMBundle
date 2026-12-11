@@ -8,6 +8,8 @@ use DateTimeImmutable;
 use Exception;
 use LiveUX\NetgsmBundle\Exception\TransportException;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
+use LiveUX\NetgsmBundle\Util\VarDumperRedactor;
+use SensitiveParameter;
 
 /**
  * Immutable Bearer token pair returned by Netgsm Authorization API v3.
@@ -17,18 +19,26 @@ use LiveUX\NetgsmBundle\Util\PayloadCaster;
  */
 final readonly class Token
 {
+    public const string BEARER_TOKEN_PATTERN = '/^[\x21-\x7E]{1,8192}\z/';
+
     private const int MAX_EXPIRES_IN = 315360000; // 10 years upper bound to prevent timestamp/TTL overflow
 
+    public int $expiresAtTimestamp;
+
     public function __construct(
+        #[SensitiveParameter]
         public string $accessToken,
         public string $tokenType,
         public int $expiresIn,
         public DateTimeImmutable $expiresAt,
+        #[SensitiveParameter]
         public ?string $refreshToken,
         public string $scope,
         public int $userId,
         public int $subUserId,
     ) {
+        VarDumperRedactor::register();
+        $this->expiresAtTimestamp = $this->expiresAt->getTimestamp();
     }
 
     /**
@@ -36,29 +46,30 @@ final readonly class Token
      *
      * @param array<array-key, mixed> $data
      *
-     * @throws TransportException when required token fields are missing
+     * @throws TransportException when required token fields are missing or malformed
      */
-    public static function fromApiResponse(array $data, DateTimeImmutable $now): self
+    public static function fromApiResponse(#[SensitiveParameter] array $data, DateTimeImmutable $now): self
     {
-        $accessToken = is_string($data['access_token'] ?? null) ? trim($data['access_token']) : '';
-        if ($accessToken === '') {
-            throw new TransportException('Netgsm Auth API returned an empty or missing "access_token" field.');
+        $accessToken = PayloadCaster::toTrimmedStringOrNull($data['access_token'] ?? null);
+        if ($accessToken === null || preg_match(self::BEARER_TOKEN_PATTERN, $accessToken) !== 1) {
+            throw new TransportException('Netgsm Auth API returned an empty, missing, or malformed "access_token" field.');
+        }
+
+        $refreshToken = PayloadCaster::toTrimmedStringOrNull($data['refresh_token'] ?? null);
+        if ($refreshToken !== null && preg_match(self::BEARER_TOKEN_PATTERN, $refreshToken) !== 1) {
+            throw new TransportException('Netgsm Auth API returned a malformed "refresh_token" field.');
         }
 
         $expiresIn = self::normalizeExpiresIn($data['expires_in'] ?? null);
-        $expiresAt = $now->setTimestamp($now->getTimestamp() + $expiresIn);
-
-        $refreshToken = is_string($data['refresh_token'] ?? null) && trim($data['refresh_token']) !== ''
-            ? trim($data['refresh_token'])
-            : null;
+        $expiresAt = $now->modify(sprintf('+%d seconds', $expiresIn));
 
         return new self(
             accessToken: $accessToken,
-            tokenType: is_string($data['token_type'] ?? null) && trim($data['token_type']) !== '' ? trim($data['token_type']) : 'Bearer',
+            tokenType: PayloadCaster::toTrimmedStringOrNull($data['token_type'] ?? null) ?? 'Bearer',
             expiresIn: $expiresIn,
             expiresAt: $expiresAt,
             refreshToken: $refreshToken,
-            scope: is_string($data['scope'] ?? null) && trim($data['scope']) !== '' ? trim($data['scope']) : 'sms',
+            scope: PayloadCaster::toTrimmedStringOrNull($data['scope'] ?? null) ?? 'sms',
             userId: PayloadCaster::toInt($data['user_id'] ?? null, 0),
             subUserId: PayloadCaster::toInt($data['sub_user_id'] ?? null, 0),
         );
@@ -75,7 +86,7 @@ final readonly class Token
             'access_token' => $this->accessToken,
             'token_type' => $this->tokenType,
             'expires_in' => $this->expiresIn,
-            'expires_at' => $this->expiresAt->getTimestamp(),
+            'expires_at' => $this->expiresAtTimestamp,
             'refresh_token' => $this->refreshToken,
             'scope' => $this->scope,
             'user_id' => $this->userId,
@@ -88,12 +99,17 @@ final readonly class Token
      *
      * @param array<string, mixed> $data
      */
-    public static function fromCacheArray(array $data): ?self
+    public static function fromCacheArray(#[SensitiveParameter] array $data): ?self
     {
-        $accessToken = is_string($data['access_token'] ?? null) ? trim($data['access_token']) : '';
+        $accessToken = PayloadCaster::toTrimmedStringOrNull($data['access_token'] ?? null);
         $expiresAtTs = PayloadCaster::toNullableInt($data['expires_at'] ?? null);
 
-        if ($accessToken === '' || $expiresAtTs === null) {
+        if ($accessToken === null || $expiresAtTs === null || preg_match(self::BEARER_TOKEN_PATTERN, $accessToken) !== 1) {
+            return null;
+        }
+
+        $refreshToken = PayloadCaster::toTrimmedStringOrNull($data['refresh_token'] ?? null);
+        if ($refreshToken !== null && preg_match(self::BEARER_TOKEN_PATTERN, $refreshToken) !== 1) {
             return null;
         }
 
@@ -103,34 +119,61 @@ final readonly class Token
             return null;
         }
 
-        $tokenType = is_string($data['token_type'] ?? null) && trim($data['token_type']) !== '' ? trim($data['token_type']) : 'Bearer';
-        $refreshToken = is_string($data['refresh_token'] ?? null) && trim($data['refresh_token']) !== '' ? trim($data['refresh_token']) : null;
-        $scope = is_string($data['scope'] ?? null) && trim($data['scope']) !== '' ? trim($data['scope']) : 'sms';
-
         return new self(
             accessToken: $accessToken,
-            tokenType: $tokenType,
+            tokenType: PayloadCaster::toTrimmedStringOrNull($data['token_type'] ?? null) ?? 'Bearer',
             expiresIn: self::normalizeExpiresIn($data['expires_in'] ?? null),
             expiresAt: $expiresAt,
             refreshToken: $refreshToken,
-            scope: $scope,
+            scope: PayloadCaster::toTrimmedStringOrNull($data['scope'] ?? null) ?? 'sms',
             userId: PayloadCaster::toInt($data['user_id'] ?? null, 0),
             subUserId: PayloadCaster::toInt($data['sub_user_id'] ?? null, 0),
         );
     }
 
     /**
-     * Returns whether this access token is expired or within the effective leeway of expiring.
+     * Masks bearer and refresh tokens in `var_dump()`, `print_r()`, and Symfony `VarDumper` dumps.
      *
-     * Leeway is automatically capped to half of `$this->expiresIn` so a large `token_leeway`
-     * value can never cause an infinite refresh loop on short-lived tokens.
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'accessToken' => '[REDACTED]',
+            'tokenType' => $this->tokenType,
+            'expiresIn' => $this->expiresIn,
+            'expiresAt' => $this->expiresAt,
+            'refreshToken' => $this->refreshToken !== null ? '[REDACTED]' : null,
+            'scope' => $this->scope,
+            'userId' => $this->userId,
+            'subUserId' => $this->subUserId,
+        ];
+    }
+
+    /**
+     * Returns whether this access token is expired or within the effective leeway of expiring.
      */
     public function isExpired(DateTimeImmutable $now, int $leewaySeconds = 300): bool
     {
-        $effectiveLeeway = min(max(0, $leewaySeconds), max(0, intdiv($this->expiresIn, 2)));
-        $effectiveThreshold = $now->getTimestamp() + $effectiveLeeway;
+        return $this->isExpiredAtTimestamp($now->getTimestamp(), $leewaySeconds);
+    }
 
-        return $this->expiresAt->getTimestamp() <= $effectiveThreshold;
+    /**
+     * Zero-allocation Unix-timestamp expiry check used on the hot `TokenManager::getAccessToken()` path.
+     */
+    public function isExpiredAtTimestamp(int $unixTimestamp, int $leewaySeconds = 300): bool
+    {
+        $effectiveLeeway = min(max(0, $leewaySeconds), max(0, intdiv($this->expiresIn, 2)));
+
+        return $this->expiresAtTimestamp <= ($unixTimestamp + $effectiveLeeway);
+    }
+
+    /**
+     * Returns whether the token has reached its hard JWT expiration (within `$safetyMarginSeconds` of `expiresAt`).
+     */
+    public function isHardExpiredAtTimestamp(int $unixTimestamp, int $safetyMarginSeconds = 5): bool
+    {
+        return $this->expiresAtTimestamp <= ($unixTimestamp + max(0, $safetyMarginSeconds));
     }
 
     private static function normalizeExpiresIn(mixed $value): int

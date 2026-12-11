@@ -12,6 +12,7 @@ use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Enum\ApiErrorCode;
 use LiveUX\NetgsmBundle\Exception\ApiException;
 use LiveUX\NetgsmBundle\Exception\AuthenticationException;
+use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Exception\ConflictException;
 use LiveUX\NetgsmBundle\Exception\ForbiddenException;
 use LiveUX\NetgsmBundle\Exception\InsufficientCreditException;
@@ -26,6 +27,7 @@ use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -41,6 +43,17 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  */
 final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
 {
+    private const string HEADER_NAME_PATTERN = '/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+\z/';
+
+    /** @var array<string, true> */
+    private const array RESERVED_HEADERS = [
+        'accept' => true,
+        'content-length' => true,
+        'content-type' => true,
+        'host' => true,
+        'transfer-encoding' => true,
+    ];
+
     public function __construct(
         private HttpClientInterface $httpClient,
         private TokenManagerInterface $tokenManager,
@@ -55,9 +68,11 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         string $method,
         string $path,
         array $query = [],
+        #[SensitiveParameter]
         ?array $body = null,
         array $headers = [],
     ): array {
+        HttpTransportHelper::assertSafePath($path, 'SMS');
         $accessToken = $this->tokenManager->getAccessToken($account);
         $canRetryOnUnauthorized = !$account->hasStaticAccessToken() && ($account->hasApiKey() || $account->hasCredentials());
 
@@ -77,59 +92,63 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         string $method,
         string $path,
         array $query,
+        #[SensitiveParameter]
         ?array $body,
         array $headers,
+        #[SensitiveParameter]
         string $accessToken,
         bool $allowUnauthorizedRetry,
+        #[SensitiveParameter]
         array $previousSecrets = [],
     ): array {
         $url = $this->buildUrl($account->getEffectiveSmsBaseUrl(), $path, $query);
         $options = $this->buildRequestOptions($account, $accessToken, $body, $headers);
-        $startedAt = microtime(true);
-        $now = $this->now();
-        $extraSecrets = array_values(array_unique([...$previousSecrets, $accessToken]));
-        $telemetryEnabled = $this->isTelemetryEnabled();
-        $requestSummary = $telemetryEnabled ? $this->summarizeRequest($account, $path, $query, $body, $extraSecrets) : null;
+        $telemetryEnabled = HttpTransportHelper::isTelemetryEnabled($this->recorder);
+        $startedAt = $telemetryEnabled ? microtime(true) : 0.0;
+        $now = $telemetryEnabled ? HttpTransportHelper::now($this->clock) : null;
+        $extraSecrets = $telemetryEnabled ? $this->collectExtraSecrets($path, $body, $accessToken, $previousSecrets) : null;
+        $requestSummary = $telemetryEnabled ? $this->summarizeRequest($account, $path, $query, $body, $extraSecrets ?? []) : null;
 
         try {
             $response = $this->httpClient->request($method, $url, $options);
             $statusCode = $response->getStatusCode();
-            $responseHeaders = $response->getHeaders(false);
-            $rawBody = $response->getContent(false);
+            $responseHeaders = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300)
+                ? $response->getHeaders(false)
+                : [];
+            $rawBody = HttpTransportHelper::readBoundedResponse(
+                $this->httpClient,
+                $response,
+                $account->timeout,
+                HttpTransportHelper::MAX_API_RESPONSE_BYTES,
+                'SMS',
+                $method,
+                $path,
+            );
         } catch (TransportExceptionInterface $e) {
-            $durationMs = (microtime(true) - $startedAt) * 1000.0;
-            $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
-            $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
-            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now, false, null, null, 'TRANSPORT_ERROR', $safeMessage, null, $requestSummary, null);
-
-            throw new TransportException(sprintf('Netgsm SMS API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+            $resolvedSecrets = $extraSecrets ?? $this->collectExtraSecrets($path, $body, $accessToken, $previousSecrets);
+            $this->handleTransportException($account, $method, $path, $startedAt, $now, $telemetryEnabled, $requestSummary, $resolvedSecrets, $e);
         }
 
-        $durationMs = (microtime(true) - $startedAt) * 1000.0;
-        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $now);
+        if ($statusCode >= 200 && $statusCode < 300 && !$telemetryEnabled) {
+            /** @var array<string, mixed> $fastDecoded */
+            $fastDecoded = HttpTransportHelper::decodeJsonBody($rawBody, $statusCode, $method, $path, 'SMS', 'message', $account, allowEmpty2xx: true);
+
+            return $fastDecoded;
+        }
+
+        $resolvedNow = $now ?? HttpTransportHelper::now($this->clock);
+        $resolvedSecrets = $extraSecrets ?? $this->collectExtraSecrets($path, $body, $accessToken, $previousSecrets);
+        $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
+        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $resolvedNow);
 
         if ($statusCode === 401 && $allowUnauthorizedRetry) {
-            $this->recordTelemetry($account, $method, $path, 401, $durationMs, $now, false, null, $this->extractHeader($responseHeaders, 'x-thread-id'), ApiErrorCode::UNAUTHENTICATED->value, 'HTTP 401; refreshing token and retrying once.', $rateLimit, $requestSummary, null);
-            $this->logger?->info('Netgsm SMS API returned 401; refreshing token and retrying request once.', [
-                'account' => $account->name,
-                'method' => $method,
-                'path' => $path,
-            ]);
-            $freshAccessToken = $this->tokenManager->refreshAfterUnauthorized($account, $accessToken);
-
-            return $this->sendWithRetry($account, $method, $path, $query, $body, $headers, $freshAccessToken, false, $extraSecrets);
+            return $this->retryAfterUnauthorized($account, $method, $path, $query, $body, $headers, $accessToken, $durationMs, $resolvedNow, $responseHeaders, $rateLimit, $requestSummary, $resolvedSecrets);
         }
 
-        try {
-            $decoded = $this->decodeResponseBody($account, $rawBody, $statusCode, $method, $path, $extraSecrets);
-        } catch (TransportException $e) {
-            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, null, $this->extractHeader($responseHeaders, 'x-thread-id'), 'INVALID_JSON', $e->getMessage(), $rateLimit, $requestSummary, null);
-
-            throw $e;
-        }
+        $decoded = $this->decodeResponseOrRecordFailure($account, $rawBody, $statusCode, $method, $path, $durationMs, $resolvedNow, $responseHeaders, $rateLimit, $requestSummary, $resolvedSecrets);
 
         if ($statusCode < 200 || $statusCode >= 300) {
-            $this->handleErrorResponse($account, $method, $path, $statusCode, $durationMs, $now, $decoded, $responseHeaders, $rateLimit, $requestSummary, $extraSecrets);
+            $this->handleErrorResponse($account, $method, $path, $statusCode, $durationMs, $resolvedNow, $decoded, $responseHeaders, $rateLimit, $requestSummary, $resolvedSecrets);
         }
 
         $jobId = is_string($decoded['jobId'] ?? null) ? $decoded['jobId'] : null;
@@ -139,18 +158,162 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             $path,
             $statusCode,
             $durationMs,
-            $now,
+            $resolvedNow,
             true,
             $jobId,
-            $this->extractHeader($responseHeaders, 'x-thread-id'),
+            HttpTransportHelper::extractHeader($responseHeaders, 'x-thread-id'),
             null,
             null,
             $rateLimit,
             $requestSummary,
-            $telemetryEnabled ? $this->summarizeResponse($account, $decoded, $extraSecrets) : null,
+            $this->summarizeResponse($account, $decoded, $resolvedSecrets),
         );
 
         return $decoded;
+    }
+
+    /**
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     */
+    private function handleTransportException(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        float $startedAt,
+        ?DateTimeImmutable $now,
+        bool $telemetryEnabled,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+        TransportExceptionInterface $e,
+    ): never {
+        $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
+        $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
+        if ($telemetryEnabled) {
+            $durationMs = (microtime(true) - $startedAt) * 1000.0;
+            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now ?? HttpTransportHelper::now($this->clock), false, null, null, 'TRANSPORT_ERROR', $safeMessage, null, $requestSummary, null);
+        }
+
+        throw new TransportException(sprintf('Netgsm SMS API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+    }
+
+    /**
+     * @param array<string, mixed>         $query
+     * @param array<string, mixed>|null    $body
+     * @param array<string, string>        $headers
+     * @param array<array<string>>         $responseHeaders
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     *
+     * @return array<string, mixed>
+     */
+    private function retryAfterUnauthorized(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        array $query,
+        #[SensitiveParameter]
+        ?array $body,
+        array $headers,
+        #[SensitiveParameter]
+        string $accessToken,
+        float $durationMs,
+        DateTimeImmutable $now,
+        array $responseHeaders,
+        ?RateLimitInfo $rateLimit,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): array {
+        $this->recordTelemetry($account, $method, $path, 401, $durationMs, $now, false, null, HttpTransportHelper::extractHeader($responseHeaders, 'x-thread-id'), ApiErrorCode::UNAUTHENTICATED->value, 'HTTP 401; refreshing token and retrying once.', $rateLimit, $requestSummary, null);
+        $this->logger?->info('Netgsm SMS API returned 401; refreshing token and retrying request once.', [
+            'account' => $account->name,
+            'method' => $method,
+            'path' => $path,
+        ]);
+        $freshAccessToken = $this->tokenManager->refreshAfterUnauthorized($account, $accessToken);
+
+        return $this->sendWithRetry($account, $method, $path, $query, $body, $headers, $freshAccessToken, false, $extraSecrets);
+    }
+
+    /**
+     * @param array<array<string>>         $responseHeaders
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     *
+     * @return array<string, mixed>
+     */
+    private function decodeResponseOrRecordFailure(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        string $rawBody,
+        int $statusCode,
+        string $method,
+        string $path,
+        float $durationMs,
+        DateTimeImmutable $now,
+        array $responseHeaders,
+        ?RateLimitInfo $rateLimit,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): array {
+        try {
+            /** @var array<string, mixed> $decoded */
+            $decoded = HttpTransportHelper::decodeJsonBody($rawBody, $statusCode, $method, $path, 'SMS', 'message', $account, $extraSecrets, allowEmpty2xx: true);
+
+            return $decoded;
+        } catch (TransportException $e) {
+            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, null, HttpTransportHelper::extractHeader($responseHeaders, 'x-thread-id'), 'INVALID_JSON', $e->getMessage(), $rateLimit, $requestSummary, null);
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed>|null $body
+     * @param list<string>              $previousSecrets
+     *
+     * @return list<string>
+     */
+    private function collectExtraSecrets(
+        string $path,
+        #[SensitiveParameter]
+        ?array $body,
+        #[SensitiveParameter]
+        string $accessToken,
+        #[SensitiveParameter]
+        array $previousSecrets,
+    ): array {
+        $secrets = [...$previousSecrets, $accessToken];
+
+        if ($body !== null) {
+            $normalizedPath = '/' . ltrim($path, '/');
+            if ($normalizedPath === '/send/otp' && is_string($body['text'] ?? null)) {
+                $otpText = trim($body['text']);
+                if ($otpText !== '') {
+                    $secrets[] = $otpText;
+                }
+            } elseif (str_starts_with($normalizedPath, '/webhooks/')) {
+                if (is_string($body['headers'] ?? null)) {
+                    $colonPos = strpos($body['headers'], ':');
+                    if ($colonPos !== false) {
+                        $headerSecret = trim(substr($body['headers'], $colonPos + 1));
+                        if (strlen($headerSecret) >= 4) {
+                            $secrets[] = $headerSecret;
+                        }
+                    }
+                }
+                if (is_string($body['url'] ?? null)) {
+                    foreach (SecretRedactor::extractUrlSecrets($body['url']) as $urlSecret) {
+                        $secrets[] = $urlSecret;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique(array_filter($secrets, static fn (string $s): bool => $s !== '')));
     }
 
     /**
@@ -170,9 +333,10 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         array $responseHeaders,
         ?RateLimitInfo $rateLimit,
         ?array $requestSummary,
+        #[SensitiveParameter]
         array $extraSecrets = [],
     ): never {
-        $threadId = $this->extractHeader($responseHeaders, 'x-thread-id');
+        $threadId = HttpTransportHelper::extractHeader($responseHeaders, 'x-thread-id');
         $exception = $this->createApiException($account, $statusCode, $decoded, $threadId, $rateLimit, $extraSecrets);
         $this->recordTelemetry(
             $account,
@@ -188,7 +352,7 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             $exception->getMessage(),
             $rateLimit,
             $requestSummary,
-            $this->isTelemetryEnabled() ? $this->summarizeErrorResponse($account, $decoded, $extraSecrets) : null,
+            HttpTransportHelper::isTelemetryEnabled($this->recorder) ? $this->summarizeErrorResponse($account, $decoded, $extraSecrets) : null,
         );
         $this->logger?->warning('Netgsm SMS API returned an error response.', [
             'account' => $account->name,
@@ -196,8 +360,8 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             'method' => $method,
             'path' => $path,
             'status' => $statusCode,
-            'code' => $exception->rawErrorCode,
-            'request_id' => $exception->requestId,
+            'code' => SecretRedactor::sanitizeLogScalar($exception->rawErrorCode),
+            'request_id' => SecretRedactor::sanitizeLogScalar($exception->requestId),
         ]);
 
         throw $exception;
@@ -220,9 +384,10 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             }
 
             if (is_array($value)) {
+                $encodedKey = rawurlencode($key);
                 foreach ($value as $item) {
                     if ($item !== null && is_scalar($item)) {
-                        $pairs[] = rawurlencode($key) . '=' . rawurlencode($this->stringifyQueryValue($item));
+                        $pairs[] = $encodedKey . '=' . rawurlencode($this->stringifyQueryValue($item));
                     }
                 }
                 continue;
@@ -241,6 +406,9 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         if (is_bool($value)) {
             return $value ? 'true' : 'false';
         }
+        if (is_float($value) && !is_finite($value)) {
+            throw new ConfigurationException('Netgsm SMS query parameter float value must be finite.');
+        }
 
         return (string) $value;
     }
@@ -253,16 +421,32 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
      */
     private function buildRequestOptions(
         AccountConfig $account,
+        #[SensitiveParameter]
         string $accessToken,
+        #[SensitiveParameter]
         ?array $body,
         array $extraHeaders,
     ): array {
         $requestHeaders = [];
         foreach ($extraHeaders as $name => $value) {
-            if (strtolower($name) === 'authorization') {
+            $trimmedName = trim((string) $name);
+            if ($trimmedName === '' || preg_match(self::HEADER_NAME_PATTERN, $trimmedName) !== 1) {
+                throw new ConfigurationException(sprintf('Invalid Netgsm SMS HTTP header name "%s".', SecretRedactor::sanitizeLogScalar((string) $name) ?? ''));
+            }
+
+            $lowerName = strtolower($trimmedName);
+            if ($lowerName === 'authorization') {
                 continue;
             }
-            $requestHeaders[$name] = $value;
+            if (isset(self::RESERVED_HEADERS[$lowerName])) {
+                throw new ConfigurationException(sprintf('Netgsm SMS HTTP header "%s" is managed by the transport and cannot be overridden.', $trimmedName));
+            }
+
+            if (preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value) === 1) {
+                throw new ConfigurationException(sprintf('Netgsm SMS HTTP header "%s" value contains forbidden control characters.', $trimmedName));
+            }
+
+            $requestHeaders[$trimmedName] = $value;
         }
 
         $requestHeaders['Accept'] = 'application/json';
@@ -270,7 +454,10 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
 
         $options = [
             'headers' => $requestHeaders,
+            'buffer' => false,
+            'max_redirects' => 0,
             'timeout' => $account->timeout,
+            'max_duration' => HttpTransportHelper::defaultMaxDuration($account->timeout),
         ];
 
         if ($body !== null) {
@@ -286,52 +473,24 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
     }
 
     /**
-     * @param list<string> $extraSecrets
-     *
-     * @return array<string, mixed>
-     */
-    private function decodeResponseBody(AccountConfig $account, string $rawBody, int $statusCode, string $method, string $path, array $extraSecrets = []): array
-    {
-        if ($statusCode === 204 || trim($rawBody) === '') {
-            return [];
-        }
-
-        try {
-            $decoded = json_decode($rawBody, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            if ($statusCode >= 400) {
-                return ['message' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm SMS API returned invalid JSON (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode, $e);
-        }
-
-        if (!is_array($decoded)) {
-            if ($statusCode >= 400) {
-                return ['message' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm SMS API returned unexpected JSON payload type (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode);
-        }
-
-        return $decoded;
-    }
-
-    /**
      * @param array<array-key, mixed> $data
      * @param list<string>            $extraSecrets
      */
-    private function createApiException(AccountConfig $account, int $statusCode, array $data, ?string $threadId, ?RateLimitInfo $rateLimit, array $extraSecrets = []): ApiException|AuthenticationException
-    {
+    private function createApiException(
+        AccountConfig $account,
+        int $statusCode,
+        array $data,
+        ?string $threadId,
+        ?RateLimitInfo $rateLimit,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): ApiException|AuthenticationException {
         $rawCode = PayloadCaster::toNullableString($data['code'] ?? null, trim: true);
         $codeEnum = $rawCode !== null ? ApiErrorCode::tryFrom($rawCode) : null;
-        $rawApiMessage = is_string($data['message'] ?? null) && trim($data['message']) !== ''
-            ? trim($data['message'])
-            : sprintf('Netgsm SMS API request failed with HTTP %d.', $statusCode);
+        $rawApiMessage = PayloadCaster::toTrimmedStringOrNull($data['message'] ?? null)
+            ?? sprintf('Netgsm SMS API request failed with HTTP %d.', $statusCode);
         $apiMessage = SecretRedactor::scrubText($rawApiMessage, $account, $extraSecrets);
-        $requestId = is_string($data['requestId'] ?? null) && trim($data['requestId']) !== ''
-            ? trim($data['requestId'])
-            : $threadId;
+        $requestId = PayloadCaster::toTrimmedStringOrNull($data['requestId'] ?? null) ?? $threadId;
 
         $timestamp = $this->parseTimestamp($data['timestamp'] ?? null);
         $violations = $this->parseViolations($data['violations'] ?? null, $account, $extraSecrets);
@@ -344,31 +503,36 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             return new AuthenticationException($formattedMessage, $statusCode, null, $rawCode ?? ApiErrorCode::UNAUTHENTICATED->value, $requestId, null, null, $apiMessage, null, null, null, [], [], $retryAfter, $rateLimit);
         }
 
+        $exceptionClass = $this->resolveApiExceptionClass($statusCode, $codeEnum);
+
+        return new $exceptionClass($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+    }
+
+    /**
+     * @return class-string<ApiException>
+     */
+    private function resolveApiExceptionClass(int $statusCode, ?ApiErrorCode $codeEnum): string
+    {
         if ($codeEnum === ApiErrorCode::RATE_LIMITED || $statusCode === 429) {
-            return new RateLimitException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return RateLimitException::class;
         }
-
         if ($codeEnum === ApiErrorCode::INSUFFICIENT_CREDIT) {
-            return new InsufficientCreditException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return InsufficientCreditException::class;
         }
-
         if ($statusCode === 403 || $codeEnum === ApiErrorCode::FORBIDDEN || $codeEnum === ApiErrorCode::E_SIGNATURE_REQUIRED) {
-            return new ForbiddenException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return ForbiddenException::class;
         }
-
         if ($statusCode === 404 || $codeEnum === ApiErrorCode::NOT_FOUND) {
-            return new NotFoundException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return NotFoundException::class;
         }
-
         if ($statusCode === 409 || $codeEnum === ApiErrorCode::ALREADY_EXISTS) {
-            return new ConflictException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return ConflictException::class;
         }
-
         if ($statusCode === 400 || $statusCode === 422) {
-            return new ValidationException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+            return ValidationException::class;
         }
 
-        return new ApiException($formattedMessage, $statusCode, $codeEnum, $rawCode, $apiMessage, $requestId, $timestamp, $violations, $rejectedItems, $rejectedTruncated, $retryAfter, $rateLimit);
+        return ApiException::class;
     }
 
     private function parseTimestamp(mixed $raw): ?DateTimeImmutable
@@ -385,17 +549,22 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
      *
      * @return list<ApiViolation>
      */
-    private function parseViolations(mixed $raw, AccountConfig $account, array $extraSecrets = []): array
-    {
+    private function parseViolations(
+        mixed $raw,
+        AccountConfig $account,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         if (!is_array($raw)) {
             return [];
         }
 
+        $scrubber = SecretRedactor::createScrubber($account, $extraSecrets);
         $items = [];
         foreach ($raw as $entry) {
             if (is_array($entry)) {
                 $violation = ApiViolation::fromArray($entry);
-                $items[] = new ApiViolation($violation->field, SecretRedactor::scrubText($violation->message, $account, $extraSecrets));
+                $items[] = new ApiViolation($violation->field, $scrubber($violation->message));
             }
         }
 
@@ -430,8 +599,15 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
      *
      * @return array<array-key, mixed>
      */
-    private function summarizeRequest(AccountConfig $account, string $path, array $query, ?array $body, array $extraSecrets = []): array
-    {
+    private function summarizeRequest(
+        AccountConfig $account,
+        string $path,
+        array $query,
+        #[SensitiveParameter]
+        ?array $body,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         $summary = [];
         if ($query !== []) {
             $summary['query'] = SecretRedactor::redactObject($query, $account, $extraSecrets);
@@ -450,6 +626,10 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         $normalizedPath = '/' . ltrim($path, '/');
         if ($normalizedPath === '/send/otp' && isset($compactedBody['text'])) {
             $compactedBody['text'] = '[REDACTED OTP]';
+        } elseif (($normalizedPath === '/directory/send' || $normalizedPath === '/length') && is_string($compactedBody['text'] ?? null)) {
+            $compactedBody['text'] = sprintf('[%d chars]', mb_strlen($compactedBody['text'], 'UTF-8'));
+        } elseif (str_starts_with($normalizedPath, '/webhooks/') && is_string($compactedBody['url'] ?? null)) {
+            $compactedBody['url'] = SecretRedactor::redactUrlQuery($compactedBody['url']);
         }
 
         $summary['body'] = SecretRedactor::redactObject($compactedBody, $account, $extraSecrets);
@@ -463,8 +643,12 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
      *
      * @return array<array-key, mixed>
      */
-    private function summarizeErrorResponse(AccountConfig $account, array $decoded, array $extraSecrets = []): array
-    {
+    private function summarizeErrorResponse(
+        AccountConfig $account,
+        array $decoded,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         $compacted = $decoded;
         $notes = [];
 
@@ -490,8 +674,12 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
      *
      * @return array<array-key, mixed>
      */
-    private function summarizeResponse(AccountConfig $account, array $decoded, array $extraSecrets = []): array
-    {
+    private function summarizeResponse(
+        AccountConfig $account,
+        array $decoded,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         $summary = [];
         foreach (['jobId', 'status', 'accepted', 'rejected', 'count', 'total', 'parts', 'length', 'fits', 'review', 'added', 'removed'] as $key) {
             if (array_key_exists($key, $decoded)) {
@@ -500,16 +688,6 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
         }
 
         return SecretRedactor::redactObject($summary, $account, $extraSecrets);
-    }
-
-    /**
-     * @param array<array<string>> $headers
-     */
-    private function extractHeader(array $headers, string $name): ?string
-    {
-        $values = $headers[$name] ?? null;
-
-        return is_array($values) && isset($values[0]) && trim($values[0]) !== '' ? trim($values[0]) : null;
     }
 
     /**
@@ -554,15 +732,5 @@ final readonly class NetgsmHttpClient implements NetgsmHttpClientInterface
             requestSummary: $requestSummary,
             responseSummary: $responseSummary,
         ));
-    }
-
-    private function isTelemetryEnabled(): bool
-    {
-        return $this->recorder !== null && $this->recorder->isEnabled();
-    }
-
-    private function now(): DateTimeImmutable
-    {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
     }
 }

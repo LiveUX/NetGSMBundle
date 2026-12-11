@@ -81,14 +81,14 @@ final class TemplatesCommand extends Command
             $rows = [];
             foreach ($response->templates as $tpl) {
                 $params = array_map(
-                    static fn ($p): string => sprintf('%s:%s', $p->name, $p->rawType),
+                    static fn ($p): string => sprintf('%s:%s', CliOptionParser::sanitizeOutput($p->name, ''), CliOptionParser::sanitizeOutput($p->rawType, '')),
                     $tpl->parameters,
                 );
                 $rows[] = [
                     (string) $tpl->templateId,
-                    $tpl->type,
+                    CliOptionParser::sanitizeOutput($tpl->type),
                     $tpl->isPublic ? 'Public' : 'Account',
-                    $tpl->content,
+                    CliOptionParser::sanitizeOutput($tpl->content, ''),
                     implode(', ', $params),
                 ];
             }

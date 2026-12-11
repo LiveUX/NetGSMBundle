@@ -20,13 +20,38 @@ final class DateTimeFormatter
 {
     public const string TURKEY_TIMEZONE = 'Europe/Istanbul';
 
+    private const int MAX_WEBHOOK_DATE_CACHE_SIZE = 64;
+
+    private static ?DateTimeZone $turkeyTz = null;
+
+    private static ?DateTimeZone $utcTz = null;
+
+    /** @var array<string, DateTimeImmutable> */
+    private static array $webhookDateCache = [];
+
+    /**
+     * Returns a cached singleton `DateTimeZone('Europe/Istanbul')` instance to avoid repeated tzdb allocations in loops.
+     */
+    public static function turkeyTimeZone(): DateTimeZone
+    {
+        return self::$turkeyTz ??= new DateTimeZone(self::TURKEY_TIMEZONE);
+    }
+
+    /**
+     * Returns a cached singleton `DateTimeZone('UTC')` instance.
+     */
+    public static function utcTimeZone(): DateTimeZone
+    {
+        return self::$utcTz ??= new DateTimeZone('UTC');
+    }
+
     /**
      * Converts any DateTimeInterface into an immutable instance in Turkey time (`Europe/Istanbul`).
      */
     public static function toTurkeyTime(DateTimeInterface $dateTime): DateTimeImmutable
     {
         return DateTimeImmutable::createFromInterface($dateTime)
-            ->setTimezone(new DateTimeZone(self::TURKEY_TIMEZONE));
+            ->setTimezone(self::turkeyTimeZone());
     }
 
     /**
@@ -55,7 +80,7 @@ final class DateTimeFormatter
         }
 
         $trimmed = trim($value);
-        if ($trimmed === '' || str_starts_with($trimmed, '0000-00-00') || preg_match('/^\d{4}-\d{2}-\d{2}/', $trimmed) !== 1) {
+        if (!self::hasValidIsoDatePrefix($trimmed)) {
             return null;
         }
 
@@ -86,10 +111,21 @@ final class DateTimeFormatter
             return null;
         }
 
-        $tz = new DateTimeZone(self::TURKEY_TIMEZONE);
+        if (isset(self::$webhookDateCache[$trimmed])) {
+            return self::$webhookDateCache[$trimmed];
+        }
+
+        $tz = self::turkeyTimeZone();
         $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $trimmed, $tz);
         $errors = DateTimeImmutable::getLastErrors();
         if ($parsed instanceof DateTimeImmutable && ($errors === false || ($errors['warning_count'] === 0 && $errors['error_count'] === 0))) {
+            if (strlen($trimmed) === 19) {
+                if (count(self::$webhookDateCache) >= self::MAX_WEBHOOK_DATE_CACHE_SIZE) {
+                    unset(self::$webhookDateCache[array_key_first(self::$webhookDateCache)]);
+                }
+                self::$webhookDateCache[$trimmed] = $parsed;
+            }
+
             return $parsed;
         }
 
@@ -112,5 +148,16 @@ final class DateTimeFormatter
         } catch (Exception) {
             return null;
         }
+    }
+
+    private static function hasValidIsoDatePrefix(string $trimmed): bool
+    {
+        return strlen($trimmed) >= 10
+            && !str_starts_with($trimmed, '0000-00-00')
+            && $trimmed[4] === '-'
+            && $trimmed[7] === '-'
+            && strspn($trimmed, '0123456789', 0, 4) === 4
+            && strspn($trimmed, '0123456789', 5, 2) === 2
+            && strspn($trimmed, '0123456789', 8, 2) === 2;
     }
 }

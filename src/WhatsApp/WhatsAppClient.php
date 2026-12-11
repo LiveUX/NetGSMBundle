@@ -22,6 +22,7 @@ use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageListResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateCreateResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateListResponse;
+use SensitiveParameter;
 
 /**
  * Default implementation of {@see WhatsAppClientInterface} covering all 18 Netgsm WhatsApp API v1 endpoints.
@@ -52,9 +53,6 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
             }
             $dto = new SendWhatsAppTextRequest($request, $message, $from);
         } else {
-            if (trim($request->message) === '') {
-                throw new ConfigurationException('WhatsApp text message cannot be empty.');
-            }
             $dto = $request;
         }
 
@@ -72,6 +70,7 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
 
     public function sendOtp(
         string $to,
+        #[SensitiveParameter]
         string $code,
         string $template = 'netgsm_verify_code',
         string $language = 'tr',
@@ -124,20 +123,22 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
                 $fields['from'] = $from;
             }
 
+            $maxBytes = SendWhatsAppMediaRequest::maxBytesForMediaType($request->mediaType);
             $fileSpec = [];
             if ($request->fileContent !== null) {
                 $fileSpec['content'] = $request->fileContent;
+                $fileSpec['maxBytes'] = $maxBytes;
+                if ($request->filename !== null) {
+                    $fileSpec['filename'] = $request->filename;
+                }
             } elseif ($request->filePath !== null) {
-                $fileSpec['path'] = UploadFileValidator::validate(
+                $fileSpec = UploadFileValidator::validateAndResolve(
                     filePath: $request->filePath,
                     filename: $request->filename,
                     allowedExtensions: [],
-                    maxBytes: 104_857_600,
+                    maxBytes: $maxBytes,
                     context: 'WhatsAppClient::sendMedia()',
                 );
-            }
-            if ($request->filename !== null) {
-                $fileSpec['filename'] = $request->filename;
             }
             if ($request->mimeType !== null && trim($request->mimeType) !== '') {
                 $fileSpec['mime'] = trim($request->mimeType);
@@ -148,10 +149,14 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
             return WhatsAppMessageResponse::fromArray($data);
         }
 
+        if ($request->link === null) {
+            throw new ConfigurationException('SendWhatsAppMediaRequest requires a valid URL link when not uploading a file.');
+        }
+
         $payload = [
             'to' => $request->to,
             'type' => 'url',
-            'link' => (string) $request->link,
+            'link' => $request->link,
         ];
         if ($caption !== null && trim($caption) !== '') {
             $payload['caption'] = $caption;
@@ -213,8 +218,10 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
         return WhatsAppActionResponse::fromArray($data);
     }
 
-    public function setTwoStepVerificationPin(string $pin): WhatsAppActionResponse
-    {
+    public function setTwoStepVerificationPin(
+        #[SensitiveParameter]
+        string $pin,
+    ): WhatsAppActionResponse {
         $trimmed = trim($pin);
         if (preg_match('/^\d{6}\z/', $trimmed) !== 1) {
             throw new ConfigurationException('WhatsApp two-step verification PIN must be exactly 6 numeric digits.');
@@ -253,9 +260,15 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
             throw new ConfigurationException('WhatsApp updateTemplate() requires a non-empty template "id".');
         }
 
-        $normalizedComponents = array_values($components);
+        $normalizedComponents = array_is_list($components) ? $components : array_values($components);
         if ($normalizedComponents === []) {
             throw new ConfigurationException('WhatsApp updateTemplate() requires at least one component definition.');
+        }
+        foreach ($normalizedComponents as $component) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_array($component) || $component === [] || array_is_list($component)) {
+                throw new ConfigurationException('WhatsApp updateTemplate() components must be non-empty associative arrays.');
+            }
         }
 
         $data = $this->httpClient->requestJson($this->account, 'POST', '/template/update', [
@@ -309,18 +322,13 @@ final readonly class WhatsAppClient implements WhatsAppClientInterface
 
     public function uploadProfileImage(string $filePath, ?string $filename = null): WhatsAppActionResponse
     {
-        $trimmedPath = UploadFileValidator::validate(
+        $fileSpec = UploadFileValidator::validateAndResolve(
             filePath: $filePath,
             filename: $filename,
             allowedExtensions: ['jpg', 'jpeg', 'png'],
             maxBytes: 5_242_880,
             context: 'WhatsAppClient::uploadProfileImage()',
         );
-
-        $fileSpec = ['path' => $trimmedPath];
-        if ($filename !== null && trim($filename) !== '') {
-            $fileSpec['filename'] = trim($filename);
-        }
 
         $data = $this->httpClient->requestMultipart(
             $this->account,

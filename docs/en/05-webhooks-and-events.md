@@ -16,6 +16,8 @@ liveux_netgsm:
     webhooks:
         enabled: true
         allow_unauthenticated: false
+        trusted_ips: []             # Optional IPv4/IPv6 or CIDR allowlist (e.g. ['185.88.7.0/24']) -> 403 Forbidden if unmatched
+        max_payload_bytes: 1048576  # Max request body size in bytes (default 1 MB) -> 413 Payload Too Large
         # Single printable ASCII "Header-Name: value" line (or "query:param=value" for URL-only callbacks)
         report_header: '%env(NETGSM_WEBHOOK_REPORT_HEADER)%'     # e.g. "X-Netgsm-Secret: mySuperSecretToken123"
         inbox_header: '%env(NETGSM_WEBHOOK_INBOX_HEADER)%'

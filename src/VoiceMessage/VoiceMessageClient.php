@@ -15,6 +15,7 @@ use LiveUX\NetgsmBundle\Exception\RateLimitException;
 use LiveUX\NetgsmBundle\Exception\ValidationException;
 use LiveUX\NetgsmBundle\Http\LegacyHttpClientInterface;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
+use LiveUX\NetgsmBundle\Util\LegacyResponseParser;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use LiveUX\NetgsmBundle\Util\UploadFileValidator;
@@ -35,6 +36,16 @@ use LiveUX\NetgsmBundle\VoiceMessage\Response\VoiceStartResponse;
  */
 final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 {
+    /** @var array<int|string, string> */
+    private const array CANCEL_ERROR_CODES = [
+        '30' => 'Invalid credentials, missing API permission, or IP restriction.',
+        '40' => 'No scheduled voice message found for the given bulkId.',
+        '70' => 'Invalid or missing request parameters.',
+        '80' => 'Rate limit exceeded.',
+        '100' => 'Netgsm voice system error.',
+        '101' => 'Netgsm voice system error.',
+    ];
+
     public function __construct(
         private AccountConfig $account,
         private LegacyHttpClientInterface $httpClient,
@@ -65,12 +76,12 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 
         $bodyParts = [];
         if ($request->audioId !== null) {
-            $bodyParts[] = '<audioid>' . $this->xmlEscape($request->audioId) . '</audioid>';
+            $bodyParts[] = '<audioid>' . XmlEscaper::escape($request->audioId) . '</audioid>';
         } else {
-            $bodyParts[] = '<text>' . $this->xmlEscape((string) $request->text) . '</text>';
+            $bodyParts[] = '<text>' . XmlEscaper::escape($request->text ?? '') . '</text>';
         }
         foreach ($request->numbers as $number) {
-            $bodyParts[] = '<no>' . $this->xmlEscape($number) . '</no>';
+            $bodyParts[] = '<no>' . XmlEscaper::escape($number) . '</no>';
         }
         if ($request->keys !== []) {
             $bodyParts[] = $this->buildKeysXml($request->keys);
@@ -97,16 +108,16 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         $scenarioParts = [];
         foreach ($request->steps as $step) {
             $inner = $step->audioId !== null
-                ? '<audioid>' . $this->xmlEscape($step->audioId) . '</audioid>'
-                : '<text>' . $this->xmlEscape((string) $step->text) . '</text>';
+                ? '<audioid>' . XmlEscaper::escape($step->audioId) . '</audioid>'
+                : '<text>' . XmlEscaper::escape($step->text ?? '') . '</text>';
             $scenarioParts[] = sprintf('<series s="%d">%s</series>', $step->order, $inner);
         }
 
-        $numbersXml = '';
+        $numberTags = [];
         foreach ($request->numbers as $number) {
-            $numbersXml .= '<no>' . $this->xmlEscape($number) . '</no>';
+            $numberTags[] = '<no>' . XmlEscaper::escape($number) . '</no>';
         }
-        $scenarioParts[] = '<number>' . $numbersXml . '</number>';
+        $scenarioParts[] = '<number>' . implode('', $numberTags) . '</number>';
 
         if ($request->keys !== []) {
             $scenarioParts[] = $this->buildKeysXml($request->keys);
@@ -124,8 +135,8 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
     public function cancel(string $bulkId): VoiceCancelResponse
     {
         $trimmedBulkId = trim($bulkId);
-        if ($trimmedBulkId === '') {
-            throw new ConfigurationException('Voice message bulkId cannot be empty when cancelling.');
+        if ($trimmedBulkId === '' || strlen($trimmedBulkId) > 128 || preg_match('/[\s\x00-\x1F\x7F]/', $trimmedBulkId) === 1) {
+            throw new ConfigurationException('Voice message bulkId must be a non-empty identifier (max 128 chars) without whitespace or control characters.');
         }
 
         $raw = trim($this->httpClient->postQuery($this->account, 'voice', '/voicesms/edit', [
@@ -139,14 +150,7 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
             return $jsonResult;
         }
 
-        $this->throwForLegacyCode($raw, 'cancel voice message', [
-            '30' => 'Invalid credentials, missing API permission, or IP restriction.',
-            '40' => 'No scheduled voice message found for the given bulkId.',
-            '70' => 'Invalid or missing request parameters.',
-            '80' => 'Rate limit exceeded.',
-            '100' => 'Netgsm voice system error.',
-            '101' => 'Netgsm voice system error.',
-        ]);
+        $this->throwForLegacyCode($raw, 'cancel voice message', self::CANCEL_ERROR_CODES);
 
         if ($raw === '00' || $raw === '200' || str_starts_with($raw, '00 ')) {
             return new VoiceCancelResponse(200, $raw, $trimmedBulkId);
@@ -159,18 +163,13 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 
     public function uploadAudio(string $filePath, ?string $filename = null): VoiceAudioUploadResponse
     {
-        $trimmedPath = UploadFileValidator::validate(
+        $fileSpec = UploadFileValidator::validateAndResolve(
             filePath: $filePath,
             filename: $filename,
             allowedExtensions: ['wav'],
             maxBytes: 4_194_304,
             context: 'VoiceMessageClient::uploadAudio()',
         );
-
-        $fileSpec = ['path' => $trimmedPath];
-        if ($filename !== null && trim($filename) !== '') {
-            $fileSpec['filename'] = trim($filename);
-        }
 
         $raw = trim($this->httpClient->postMultipart(
             $this->account,
@@ -194,7 +193,7 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
             '101' => 'Netgsm voice upload system error.',
         ]);
 
-        if (!$this->isValidLegacyNumericId($raw)) {
+        if (!LegacyResponseParser::isValidNumericId($raw)) {
             $safeRaw = SecretRedactor::scrubExcerpt($raw, $this->account);
 
             throw new ApiException(sprintf('Unexpected Netgsm Voice audio upload response (expected numeric audioId): "%s".', $safeRaw), 500, null, $safeRaw, $safeRaw);
@@ -211,8 +210,8 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 
         $xml = sprintf(
             "<?xml version='1.0' encoding='UTF-8'?><mainbody><header><usercode>%s</usercode><password>%s</password><startdate>%s</startdate><stopdate>%s</stopdate></header></mainbody>",
-            $this->xmlEscape((string) $this->account->username),
-            $this->xmlEscape((string) $this->account->password),
+            XmlEscaper::escape((string) $this->account->username),
+            XmlEscaper::escape((string) $this->account->password),
             DateTimeFormatter::formatTurkey($startAt, 'dmYHi'),
             DateTimeFormatter::formatTurkey($stopAt, 'dmYHi'),
         );
@@ -233,7 +232,7 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         ]);
 
         $entries = [];
-        foreach ($this->splitLegacyLines($raw) as $line) {
+        foreach (LegacyResponseParser::iterateLines($raw) as $line) {
             $cols = array_map('trim', explode('|', $line));
             if (count($cols) < 5 || $cols[0] === '') {
                 continue;
@@ -277,7 +276,8 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         ]);
 
         $singleBulkId = count($query->bulkIds) === 1 ? $query->bulkIds[0] : null;
-        $entries = $this->parseReportLines($raw, $singleBulkId);
+        $requestedBulkIdSet = array_fill_keys($query->bulkIds, true);
+        $entries = $this->parseReportLines($raw, $singleBulkId, $requestedBulkIdSet);
         if ($entries === []) {
             $safeRaw = SecretRedactor::scrubExcerpt($raw, $this->account);
 
@@ -294,7 +294,7 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         }
 
         try {
-            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
         } catch (JsonException) {
             return null;
         }
@@ -316,14 +316,7 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 
         if ($code !== null) {
             $codeStr = (string) $code;
-            $this->throwForLegacyCode($codeStr, 'cancel voice message', [
-                '30' => 'Invalid credentials, missing API permission, or IP restriction.',
-                '40' => 'No scheduled voice message found for the given bulkId.',
-                '70' => 'Invalid or missing request parameters.',
-                '80' => 'Rate limit exceeded.',
-                '100' => 'Netgsm voice system error.',
-                '101' => 'Netgsm voice system error.',
-            ]);
+            $this->throwForLegacyCode($codeStr, 'cancel voice message', self::CANCEL_ERROR_CODES);
 
             $safeDetail = SecretRedactor::scrubExcerpt($message !== '' ? $message : $raw, $this->account);
 
@@ -373,14 +366,16 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
     }
 
     /**
+     * @param array<string, true> $requestedBulkIdSet
+     *
      * @return list<VoiceReportEntry>
      */
-    private function parseReportLines(string $raw, ?string $singleBulkId = null): array
+    private function parseReportLines(string $raw, ?string $singleBulkId = null, array $requestedBulkIdSet = []): array
     {
         $entries = [];
-        foreach ($this->splitLegacyLines($raw) as $line) {
-            $parts = preg_split('/\s+/', trim($line)) ?: [];
-            $entry = $this->parseReportLine($parts, $singleBulkId);
+        foreach (LegacyResponseParser::iterateLines($raw) as $line) {
+            $parts = LegacyResponseParser::splitWhitespaceTokens($line);
+            $entry = $this->parseReportLine($parts, $singleBulkId, $requestedBulkIdSet);
             if ($entry !== null) {
                 $entries[] = $entry;
             }
@@ -394,25 +389,26 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
      * (`bulkid number status [keyPressed]`) and Netgsm `type=0` single-bulkid rows that
      * omit `bulkid` (`number status [keyPressed]`).
      *
-     * @param list<string> $parts
+     * @param list<string>        $parts
+     * @param array<string, true> $requestedBulkIdSet
      */
-    private function parseReportLine(array $parts, ?string $singleBulkId): ?VoiceReportEntry
+    private function parseReportLine(array $parts, ?string $singleBulkId, array $requestedBulkIdSet): ?VoiceReportEntry
     {
         $count = count($parts);
 
         if ($count === 2) {
-            if ($parts[1] === '60' && ctype_digit($parts[0]) && ($singleBulkId === null || $parts[0] === $singleBulkId)) {
+            if ($parts[1] === '60' && ctype_digit($parts[0]) && ($requestedBulkIdSet === [] || isset($requestedBulkIdSet[$parts[0]]))) {
                 return new VoiceReportEntry($parts[0], null, null, null, null, notFound: true);
             }
 
-            if ($singleBulkId !== null && $parts[0] !== $singleBulkId && $this->isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
+            if ($singleBulkId !== null && $parts[0] !== $singleBulkId && LegacyResponseParser::isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
                 return $this->buildReportEntry($singleBulkId, $parts[0], $parts[1], null);
             }
 
             return null;
         }
 
-        if ($count === 3 && $singleBulkId !== null && $parts[0] !== $singleBulkId && $this->isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3 && $this->isKeyPressedToken($parts[2])) {
+        if ($count === 3 && $singleBulkId !== null && $parts[0] !== $singleBulkId && LegacyResponseParser::isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3 && $this->isKeyPressedToken($parts[2])) {
             return $this->buildReportEntry($singleBulkId, $parts[0], $parts[1], $parts[2]);
         }
 
@@ -441,27 +437,6 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         );
     }
 
-    private function isValidLegacyNumericId(string $raw): bool
-    {
-        if (!ctype_digit($raw)) {
-            return false;
-        }
-
-        $stripped = ltrim($raw, '0');
-        if ($stripped === '') {
-            return false;
-        }
-
-        return strlen($stripped) > 3 || (int) $stripped > 101;
-    }
-
-    private function isPhoneLikeToken(string $token): bool
-    {
-        $digits = ltrim($token, '+');
-
-        return $digits !== '' && ctype_digit($digits) && strlen($digits) >= 7;
-    }
-
     private function isKeyPressedToken(string $token): bool
     {
         return $token === '-'
@@ -480,8 +455,8 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         ?int $ringTime,
     ): string {
         $parts = [
-            '<usercode>' . $this->xmlEscape((string) $this->account->username) . '</usercode>',
-            '<password>' . $this->xmlEscape((string) $this->account->password) . '</password>',
+            '<usercode>' . XmlEscaper::escape((string) $this->account->username) . '</usercode>',
+            '<password>' . XmlEscaper::escape((string) $this->account->password) . '</password>',
         ];
 
         if ($startAt !== null) {
@@ -496,16 +471,16 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
             $parts[] = '<key>1</key>';
         }
         if ($relationId !== null && trim($relationId) !== '') {
-            $parts[] = '<relationid>' . $this->xmlEscape(trim($relationId)) . '</relationid>';
+            $parts[] = '<relationid>' . XmlEscaper::escape(trim($relationId)) . '</relationid>';
         }
         if ($webhookUrl !== null && trim($webhookUrl) !== '') {
-            $parts[] = '<url>' . $this->xmlEscape(trim($webhookUrl)) . '</url>';
+            $parts[] = '<url>' . XmlEscaper::escape(trim($webhookUrl)) . '</url>';
         }
         if ($filter !== '0') {
-            $parts[] = '<filter>' . $this->xmlEscape($filter) . '</filter>';
+            $parts[] = '<filter>' . XmlEscaper::escape($filter) . '</filter>';
         }
         if ($ringTime !== null) {
-            $parts[] = '<ringtime>' . max(10, min(30, $ringTime)) . '</ringtime>';
+            $parts[] = '<ringtime>' . $ringTime . '</ringtime>';
         }
 
         return implode('', $parts);
@@ -519,9 +494,9 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         $details = [];
         foreach ($keys as $key) {
             $action = $key->audioId !== null
-                ? '<audioid>' . $this->xmlEscape($key->audioId) . '</audioid>'
-                : '<text>' . $this->xmlEscape((string) $key->text) . '</text>';
-            $details[] = '<keydetail><keyinfo>' . $this->xmlEscape($key->keyInfo) . '</keyinfo>' . $action . '</keydetail>';
+                ? '<audioid>' . XmlEscaper::escape($key->audioId) . '</audioid>'
+                : '<text>' . XmlEscaper::escape($key->text ?? '') . '</text>';
+            $details[] = '<keydetail><keyinfo>' . XmlEscaper::escape($key->keyInfo) . '</keyinfo>' . $action . '</keydetail>';
         }
 
         return '<keys>' . implode('', $details) . '</keys>';
@@ -529,8 +504,8 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
 
     private function parseStartResponse(string $raw): VoiceStartResponse
     {
-        $parts = preg_split('/\s+/', $raw) ?: [];
-        if (count($parts) >= 2 && in_array($parts[0], ['00', '01', '02'], true)) {
+        $parts = LegacyResponseParser::splitWhitespaceTokens($raw);
+        if (count($parts) >= 2 && in_array($parts[0], ['00', '01', '02'], true) && ctype_digit($parts[1])) {
             return new VoiceStartResponse(
                 code: $parts[0],
                 bulkId: $parts[1],
@@ -578,21 +553,5 @@ final readonly class VoiceMessageClient implements VoiceMessageClientInterface
         }
 
         throw new ApiException($message, 500, null, $raw, $knownCodes[$raw]);
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function splitLegacyLines(string $raw): array
-    {
-        $normalized = preg_replace('/<br\s*\/?>/i', "\n", $raw) ?? $raw;
-        $lines = preg_split('/\r?\n/', $normalized) ?: [];
-
-        return array_values(array_filter(array_map('trim', $lines), static fn (string $l): bool => $l !== ''));
-    }
-
-    private function xmlEscape(string $value): string
-    {
-        return XmlEscaper::escape($value);
     }
 }

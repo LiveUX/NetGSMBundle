@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\NetgsmBundle\Auth;
 
 use LiveUX\NetgsmBundle\Config\AccountConfig;
+use SensitiveParameter;
 
 /**
  * Coordinates Bearer access token acquisition, caching, distributed lock-safe rotation,
@@ -22,7 +23,12 @@ interface TokenManagerInterface
      * Handles an HTTP 401 `UNAUTHENTICATED` response by atomically checking whether a sibling
      * worker already rotated the token, and refreshing once if the rejected token is still current.
      */
-    public function refreshAfterUnauthorized(AccountConfig $account, string $rejectedAccessToken, ?string $scope = null): string;
+    public function refreshAfterUnauthorized(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        string $rejectedAccessToken,
+        ?string $scope = null,
+    ): string;
 
     /**
      * Evicts any cached token entry for the given account (both in-memory and in the PSR-6 pool).

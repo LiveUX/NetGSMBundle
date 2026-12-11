@@ -7,6 +7,7 @@ namespace LiveUX\NetgsmBundle\Auth;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\AuthenticationException;
 use LiveUX\NetgsmBundle\Exception\TransportException;
+use SensitiveParameter;
 
 /**
  * Low-level HTTP client for Netgsm Authorization API v3 (`/auth/v3`).
@@ -19,7 +20,7 @@ interface AuthClientInterface
      * @throws AuthenticationException on RFC 9457 auth/account errors (4xx/5xx)
      * @throws TransportException      on network, timeout, or JSON decoding errors
      */
-    public function refreshToken(AccountConfig $account, string $refreshToken): Token;
+    public function refreshToken(AccountConfig $account, #[SensitiveParameter] string $refreshToken): Token;
 
     /**
      * Issues a new access/refresh token pair via `POST /token` using username & password
@@ -28,5 +29,11 @@ interface AuthClientInterface
      * @throws AuthenticationException on RFC 9457 auth/account errors (4xx/5xx)
      * @throws TransportException      on network, timeout, or JSON decoding errors
      */
-    public function issueToken(AccountConfig $account, string $username, string $password, string $scope = 'sms'): Token;
+    public function issueToken(
+        AccountConfig $account,
+        string $username,
+        #[SensitiveParameter]
+        string $password,
+        string $scope = 'sms',
+    ): Token;
 }

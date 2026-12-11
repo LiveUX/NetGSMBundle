@@ -26,6 +26,9 @@ final readonly class WhatsAppTemplateCreateResponse
     public static function fromArray(array $payload): self
     {
         $data = is_array($payload['data'] ?? null) ? $payload['data'] : $payload;
+        if (is_array($data['data'] ?? null) && !isset($data['id'])) {
+            $data = $data['data'];
+        }
         $rawCategory = PayloadCaster::toString($data['category'] ?? null);
 
         return new self(

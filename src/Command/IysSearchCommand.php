@@ -96,7 +96,7 @@ final class IysSearchCommand extends Command
             $rows = [];
             foreach ($response->consents as $entry) {
                 $rows[] = [
-                    $entry->recipient,
+                    CliOptionParser::sanitizeOutput($entry->recipient),
                     $entry->recipientType !== null ? $entry->recipientType->value : '—',
                     $entry->type !== null ? $entry->type->value : '—',
                     $entry->status !== null ? $entry->status->value : 'NOT FOUND',

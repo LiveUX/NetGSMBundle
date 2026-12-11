@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Http;
 
+use Closure;
 use DateTimeImmutable;
 use JsonException;
 use LiveUX\NetgsmBundle\Auth\TokenManagerInterface;
@@ -22,6 +23,7 @@ use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -48,10 +50,14 @@ final readonly class IysHttpClient implements IysHttpClientInterface
         AccountConfig $account,
         string $method,
         string $path,
+        #[SensitiveParameter]
         array $query = [],
+        #[SensitiveParameter]
         ?array $body = null,
         ?string $requestId = null,
     ): array {
+        HttpTransportHelper::assertSafePath($path, 'IYS');
+
         if ($account->sandbox && $account->iysBaseUrl === null) {
             throw new ConfigurationException(sprintf('Netgsm IYS API v1 does not have a Sandbox environment. Account "%s" has sandbox=true; use a live account or configure "iys_base_url" explicitly.', $account->name));
         }
@@ -76,76 +82,295 @@ final readonly class IysHttpClient implements IysHttpClientInterface
         string $scope,
         string $method,
         string $path,
+        #[SensitiveParameter]
         array $query,
+        #[SensitiveParameter]
         ?array $body,
         ?string $requestId,
+        #[SensitiveParameter]
         string $accessToken,
         bool $allowRetry,
+        #[SensitiveParameter]
         array $previousSecrets = [],
     ): array {
         $url = $this->buildUrl($account->getEffectiveIysBaseUrl(), $path, $query);
         $options = $this->buildRequestOptions($account, $accessToken, $body, $requestId);
-        $startedAt = microtime(true);
-        $now = $this->now();
-        $extraSecrets = array_values(array_unique([...$previousSecrets, $accessToken]));
-        $telemetryEnabled = $this->isTelemetryEnabled();
-        $requestSummary = $telemetryEnabled ? $this->summarizeRequest($account, $query, $body, $extraSecrets) : null;
+        $telemetryEnabled = HttpTransportHelper::isTelemetryEnabled($this->recorder);
+        [$startedAt, $now, $extraSecrets, $requestSummary] = $this->initTelemetryContext($telemetryEnabled, $account, $query, $body, $accessToken, $previousSecrets);
 
         try {
             $response = $this->httpClient->request($method, $url, $options);
             $statusCode = $response->getStatusCode();
-            $responseHeaders = $response->getHeaders(false);
-            $rawBody = $response->getContent(false);
+            $responseHeaders = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300)
+                ? $response->getHeaders(false)
+                : [];
+            $rawBody = HttpTransportHelper::readBoundedResponse(
+                $this->httpClient,
+                $response,
+                $account->timeout,
+                HttpTransportHelper::MAX_API_RESPONSE_BYTES,
+                'IYS',
+                $method,
+                $path,
+            );
         } catch (TransportExceptionInterface $e) {
-            $durationMs = (microtime(true) - $startedAt) * 1000.0;
-            $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
-            $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
-            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now, false, null, 'TRANSPORT_ERROR', $safeMessage, null, $requestSummary, null);
-
-            throw new TransportException(sprintf('Netgsm IYS API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+            $resolvedSecrets = $extraSecrets ?? $this->collectExtraSecrets($body, $accessToken, $previousSecrets);
+            $this->handleTransportException($account, $method, $path, $startedAt, $now, $telemetryEnabled, $requestSummary, $resolvedSecrets, $e);
         }
 
-        $durationMs = (microtime(true) - $startedAt) * 1000.0;
-        $threadId = $this->extractHeader($responseHeaders, 'x-thread-id');
-        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $now);
+        $decodeSecrets = $extraSecrets ?? ($statusCode >= 400 ? $this->collectExtraSecrets($body, $accessToken, $previousSecrets) : []);
+        $decoded = $this->decodeResponseOrRecordFailure($account, $rawBody, $statusCode, $method, $path, $startedAt, $now, $telemetryEnabled, $responseHeaders, $requestSummary, $decodeSecrets);
+        [$errorCodeInt, $envelopeSuccess] = $this->evaluateEnvelope($statusCode, $decoded);
+
+        if ($statusCode >= 200 && $statusCode < 300 && $envelopeSuccess && !$telemetryEnabled) {
+            return $decoded;
+        }
+
+        $resolvedHeaders = $responseHeaders !== [] ? $responseHeaders : $response->getHeaders(false);
+        $resolvedNow = $now ?? HttpTransportHelper::now($this->clock);
+        $resolvedSecrets = $extraSecrets ?? $this->collectExtraSecrets($body, $accessToken, $previousSecrets);
+        $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
+        $threadId = HttpTransportHelper::extractHeader($resolvedHeaders, 'x-thread-id');
+        $rateLimit = RateLimitInfo::fromResponseHeaders($resolvedHeaders, $resolvedNow);
+
+        if ($allowRetry && $this->isAuthFailure($statusCode, $errorCodeInt)) {
+            return $this->retryAfterAuthFailure($account, $scope, $method, $path, $query, $body, $requestId, $accessToken, $statusCode, $errorCodeInt, $durationMs, $resolvedNow, $threadId, $rateLimit, $requestSummary, $resolvedSecrets);
+        }
+
+        if ($statusCode < 200 || $statusCode >= 300 || !$envelopeSuccess) {
+            $this->handleErrorResponse($account, $method, $path, $statusCode, $durationMs, $resolvedNow, $decoded, $errorCodeInt, $threadId, $rateLimit, $requestSummary, $telemetryEnabled, $resolvedSecrets);
+        }
+
+        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $resolvedNow, true, $threadId, null, null, $rateLimit, $requestSummary, $this->summarizeResponse($account, $decoded, $resolvedSecrets));
+
+        return $decoded;
+    }
+
+    /**
+     * @param array<string, mixed>      $query
+     * @param array<string, mixed>|null $body
+     * @param list<string>              $previousSecrets
+     *
+     * @return array{0: float, 1: ?DateTimeImmutable, 2: ?list<string>, 3: ?array<array-key, mixed>}
+     */
+    private function initTelemetryContext(
+        bool $telemetryEnabled,
+        AccountConfig $account,
+        #[SensitiveParameter]
+        array $query,
+        #[SensitiveParameter]
+        ?array $body,
+        #[SensitiveParameter]
+        string $accessToken,
+        #[SensitiveParameter]
+        array $previousSecrets,
+    ): array {
+        if (!$telemetryEnabled) {
+            return [0.0, null, null, null];
+        }
+
+        $extraSecrets = $this->collectExtraSecrets($body, $accessToken, $previousSecrets);
+
+        return [
+            microtime(true),
+            HttpTransportHelper::now($this->clock),
+            $extraSecrets,
+            $this->summarizeRequest($account, $query, $body, $extraSecrets),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed>         $query
+     * @param array<string, mixed>|null    $body
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     *
+     * @return array<string, mixed>
+     */
+    private function retryAfterAuthFailure(
+        AccountConfig $account,
+        string $scope,
+        string $method,
+        string $path,
+        #[SensitiveParameter]
+        array $query,
+        #[SensitiveParameter]
+        ?array $body,
+        ?string $requestId,
+        #[SensitiveParameter]
+        string $accessToken,
+        int $statusCode,
+        ?int $errorCodeInt,
+        float $durationMs,
+        DateTimeImmutable $now,
+        ?string $threadId,
+        ?RateLimitInfo $rateLimit,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): array {
+        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, $threadId, $errorCodeInt !== null ? (string) $errorCodeInt : '401', 'IYS auth failure; refreshing token and retrying once.', $rateLimit, $requestSummary, null);
+        $freshToken = $this->tokenManager->refreshAfterUnauthorized($account, $accessToken, $scope);
+
+        return $this->sendWithRetry($account, $scope, $method, $path, $query, $body, $requestId, $freshToken, false, $extraSecrets);
+    }
+
+    /**
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     */
+    private function handleTransportException(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        float $startedAt,
+        ?DateTimeImmutable $now,
+        bool $telemetryEnabled,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+        TransportExceptionInterface $e,
+    ): never {
+        $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
+        $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
+        if ($telemetryEnabled) {
+            $durationMs = (microtime(true) - $startedAt) * 1000.0;
+            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now ?? HttpTransportHelper::now($this->clock), false, null, 'TRANSPORT_ERROR', $safeMessage, null, $requestSummary, null);
+        }
+
+        throw new TransportException(sprintf('Netgsm IYS API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+    }
+
+    /**
+     * @param array<array<string>>         $responseHeaders
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     *
+     * @return array<string, mixed>
+     */
+    private function decodeResponseOrRecordFailure(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        string $rawBody,
+        int $statusCode,
+        string $method,
+        string $path,
+        float $startedAt,
+        ?DateTimeImmutable $now,
+        bool $telemetryEnabled,
+        array $responseHeaders,
+        ?array $requestSummary,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): array {
         try {
-            $decoded = $this->decodeJson($account, $rawBody, $statusCode, $method, $path, $extraSecrets);
+            /** @var array<string, mixed> $decoded */
+            $decoded = HttpTransportHelper::decodeJsonBody($rawBody, $statusCode, $method, $path, 'IYS', 'message', $account, $extraSecrets, allowEmpty2xx: true);
+
+            return $decoded;
         } catch (TransportException $e) {
-            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, $threadId, 'INVALID_JSON', $e->getMessage(), $rateLimit, $requestSummary, null);
+            if ($telemetryEnabled) {
+                $durationMs = (microtime(true) - $startedAt) * 1000.0;
+                $resolvedNow = $now ?? HttpTransportHelper::now($this->clock);
+                $threadId = HttpTransportHelper::extractHeader($responseHeaders, 'x-thread-id');
+                $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $resolvedNow);
+                $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $resolvedNow, false, $threadId, 'INVALID_JSON', $e->getMessage(), $rateLimit, $requestSummary, null);
+            }
 
             throw $e;
         }
-        $errorCodeInt = $this->extractErrorCode($decoded);
+    }
 
-        if ($allowRetry && ($statusCode === 401 || ($errorCodeInt !== null && in_array($errorCodeInt, self::IYS_AUTH_ERROR_CODES, true)))) {
-            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, $threadId, $errorCodeInt !== null ? (string) $errorCodeInt : '401', 'IYS auth failure; refreshing token and retrying once.', $rateLimit, $requestSummary, null);
-            $freshToken = $this->tokenManager->refreshAfterUnauthorized($account, $accessToken, $scope);
-
-            return $this->sendWithRetry($account, $scope, $method, $path, $query, $body, $requestId, $freshToken, false, $extraSecrets);
-        }
-
+    /**
+     * @param array<string, mixed> $decoded
+     *
+     * @return array{0: ?int, 1: bool}
+     */
+    private function evaluateEnvelope(int $statusCode, array $decoded): array
+    {
+        $errorCodeInt = PayloadCaster::toNullableInt($decoded['errorCode'] ?? null);
         $hasErrorCode = $errorCodeInt !== null && $errorCodeInt !== 0;
         $defaultSuccess = $statusCode >= 200 && $statusCode < 300 && !$hasErrorCode;
         $envelopeSuccess = PayloadCaster::toBool($decoded['success'] ?? $defaultSuccess, false) && !$hasErrorCode;
 
-        if ($statusCode < 200 || $statusCode >= 300 || !$envelopeSuccess) {
-            $exception = $this->createException($account, $statusCode, $decoded, $errorCodeInt, $threadId, $rateLimit, $extraSecrets);
-            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, $threadId, $exception->rawErrorCode, $exception->getMessage(), $rateLimit, $requestSummary, $telemetryEnabled ? $this->summarizeResponse($account, $decoded, $extraSecrets) : null);
-            $this->logger?->warning('Netgsm IYS API returned an error response.', [
-                'account' => $account->name,
-                'method' => $method,
-                'path' => $path,
-                'status' => $statusCode,
-                'error_code' => $exception->rawErrorCode,
-                'thread_id' => $threadId,
-            ]);
+        return [$errorCodeInt, $envelopeSuccess];
+    }
 
-            throw $exception;
+    private function isAuthFailure(int $statusCode, ?int $errorCodeInt): bool
+    {
+        return $statusCode === 401 || ($errorCodeInt !== null && in_array($errorCodeInt, self::IYS_AUTH_ERROR_CODES, true));
+    }
+
+    /**
+     * @param array<array-key, mixed>      $decoded
+     * @param array<array-key, mixed>|null $requestSummary
+     * @param list<string>                 $extraSecrets
+     */
+    private function handleErrorResponse(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        int $statusCode,
+        float $durationMs,
+        DateTimeImmutable $now,
+        array $decoded,
+        ?int $errorCodeInt,
+        ?string $threadId,
+        ?RateLimitInfo $rateLimit,
+        ?array $requestSummary,
+        bool $telemetryEnabled,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): never {
+        $exception = $this->createException($account, $statusCode, $decoded, $errorCodeInt, $threadId, $rateLimit, $extraSecrets);
+        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, $threadId, $exception->rawErrorCode, $exception->getMessage(), $rateLimit, $requestSummary, $telemetryEnabled ? $this->summarizeResponse($account, $decoded, $extraSecrets) : null);
+        $this->logger?->warning('Netgsm IYS API returned an error response.', [
+            'account' => $account->name,
+            'method' => $method,
+            'path' => $path,
+            'status' => $statusCode,
+            'error_code' => SecretRedactor::sanitizeLogScalar($exception->rawErrorCode),
+            'thread_id' => SecretRedactor::sanitizeLogScalar($threadId),
+        ]);
+
+        throw $exception;
+    }
+
+    /**
+     * @param array<string, mixed>|null $body
+     * @param list<string>              $previousSecrets
+     *
+     * @return list<string>
+     */
+    private function collectExtraSecrets(
+        #[SensitiveParameter]
+        ?array $body,
+        #[SensitiveParameter]
+        string $accessToken,
+        #[SensitiveParameter]
+        array $previousSecrets,
+    ): array {
+        $secrets = [...$previousSecrets, $accessToken];
+        if ($body !== null) {
+            if (is_string($body['headers'] ?? null)) {
+                $colonPos = strpos($body['headers'], ':');
+                if ($colonPos !== false) {
+                    $headerSecret = trim(substr($body['headers'], $colonPos + 1));
+                    if (strlen($headerSecret) >= 4) {
+                        $secrets[] = $headerSecret;
+                    }
+                }
+            }
+            foreach (['webhookUrl', 'url'] as $urlField) {
+                if (is_string($body[$urlField] ?? null)) {
+                    foreach (SecretRedactor::extractUrlSecrets($body[$urlField]) as $urlSecret) {
+                        $secrets[] = $urlSecret;
+                    }
+                }
+            }
         }
 
-        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, true, $threadId, null, null, $rateLimit, $requestSummary, $telemetryEnabled ? $this->summarizeResponse($account, $decoded, $extraSecrets) : null);
-
-        return $decoded;
+        return array_values(array_unique(array_filter($secrets, static fn (string $s): bool => $s !== '')));
     }
 
     private function validateRequestId(?string $requestId): ?string
@@ -167,18 +392,87 @@ final readonly class IysHttpClient implements IysHttpClientInterface
     }
 
     /**
+     * Encodes flat and 2-level `data[i][field]` bulk consent query arrays without recursive `http_build_query` overhead.
+     *
      * @param array<string, mixed> $query
      */
-    private function buildUrl(string $baseUrl, string $path, array $query): string
-    {
+    private function buildUrl(
+        string $baseUrl,
+        string $path,
+        #[SensitiveParameter]
+        array $query,
+    ): string {
         $url = rtrim($baseUrl, '/') . '/' . ltrim($path, '/');
         if ($query === []) {
             return $url;
         }
 
+        $pairs = [];
+        foreach ($query as $key => $value) {
+            if ($value === null) {
+                continue;
+            }
+            if (is_scalar($value)) {
+                $pairs[] = rawurlencode($key) . '=' . rawurlencode($this->stringifyScalar($value));
+                continue;
+            }
+            if (is_array($value)) {
+                $encodedRoot = rawurlencode($key);
+                /** @var array<int|string, string> $encodedSubKeys */
+                $encodedSubKeys = [];
+                foreach ($value as $index => $row) {
+                    if ($row === null) {
+                        continue;
+                    }
+                    $encodedIndex = is_int($index) ? (string) $index : rawurlencode((string) $index);
+                    if (is_scalar($row)) {
+                        $pairs[] = $encodedRoot . '%5B' . $encodedIndex . '%5D=' . rawurlencode($this->stringifyScalar($row));
+                        continue;
+                    }
+                    if (!is_array($row)) {
+                        return $this->fallbackBuildUrl($url, $query);
+                    }
+                    $rowPrefix = $encodedRoot . '%5B' . $encodedIndex . '%5D%5B';
+                    foreach ($row as $subKey => $subVal) {
+                        if ($subVal === null) {
+                            continue;
+                        }
+                        if (!is_scalar($subVal)) {
+                            return $this->fallbackBuildUrl($url, $query);
+                        }
+                        $encodedSubKey = $encodedSubKeys[$subKey] ??= (is_int($subKey) ? (string) $subKey : rawurlencode((string) $subKey));
+                        $pairs[] = $rowPrefix . $encodedSubKey . '%5D=' . rawurlencode($this->stringifyScalar($subVal));
+                    }
+                }
+                continue;
+            }
+
+            return $this->fallbackBuildUrl($url, $query);
+        }
+
+        return $pairs === [] ? $url : $url . '?' . implode('&', $pairs);
+    }
+
+    /**
+     * @param array<string, mixed> $query
+     */
+    private function fallbackBuildUrl(string $url, array $query): string
+    {
         $encoded = http_build_query($query, '', '&', \PHP_QUERY_RFC3986);
 
         return $encoded === '' ? $url : $url . '?' . $encoded;
+    }
+
+    private function stringifyScalar(bool|int|float|string $value): string
+    {
+        if (is_bool($value)) {
+            return $value ? '1' : '0';
+        }
+        if (is_float($value) && !is_finite($value)) {
+            throw new ConfigurationException('Netgsm IYS query parameter float value must be finite.');
+        }
+
+        return (string) $value;
     }
 
     /**
@@ -188,7 +482,9 @@ final readonly class IysHttpClient implements IysHttpClientInterface
      */
     private function buildRequestOptions(
         AccountConfig $account,
+        #[SensitiveParameter]
         string $accessToken,
+        #[SensitiveParameter]
         ?array $body,
         ?string $requestId,
     ): array {
@@ -203,7 +499,10 @@ final readonly class IysHttpClient implements IysHttpClientInterface
 
         $options = [
             'headers' => $headers,
+            'buffer' => false,
+            'max_redirects' => 0,
             'timeout' => $account->timeout,
+            'max_duration' => HttpTransportHelper::defaultMaxDuration($account->timeout),
         ];
 
         if ($body !== null) {
@@ -219,46 +518,6 @@ final readonly class IysHttpClient implements IysHttpClientInterface
     }
 
     /**
-     * @param list<string> $extraSecrets
-     *
-     * @return array<string, mixed>
-     */
-    private function decodeJson(AccountConfig $account, string $rawBody, int $statusCode, string $method, string $path, array $extraSecrets = []): array
-    {
-        if ($statusCode === 204 || trim($rawBody) === '') {
-            return [];
-        }
-
-        try {
-            $decoded = json_decode($rawBody, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            if ($statusCode >= 400) {
-                return ['success' => false, 'message' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm IYS API returned invalid JSON (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode, $e);
-        }
-
-        if (!is_array($decoded)) {
-            if ($statusCode >= 400) {
-                return ['success' => false, 'message' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm IYS API returned unexpected JSON payload type (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode);
-        }
-
-        return $decoded;
-    }
-
-    /**
-     * @param array<string, mixed> $decoded
-     */
-    private function extractErrorCode(array $decoded): ?int
-    {
-        return PayloadCaster::toNullableInt($decoded['errorCode'] ?? null);
-    }
-
-    /**
      * @param array<array-key, mixed> $decoded
      * @param list<string>            $extraSecrets
      */
@@ -269,6 +528,7 @@ final readonly class IysHttpClient implements IysHttpClientInterface
         ?int $errorCodeInt,
         ?string $threadId,
         ?RateLimitInfo $rateLimit,
+        #[SensitiveParameter]
         array $extraSecrets = [],
     ): ApiException|AuthenticationException {
         $rawCode = $errorCodeInt !== null ? (string) $errorCodeInt : null;
@@ -303,30 +563,75 @@ final readonly class IysHttpClient implements IysHttpClientInterface
     }
 
     /**
+     * Parses both `data.errors` field maps and `data.erroritem` bulk-item violation entries.
+     *
      * @param list<string> $extraSecrets
      *
      * @return list<ApiViolation>
      */
-    private function parseViolations(mixed $data, AccountConfig $account, array $extraSecrets = []): array
-    {
-        if (!is_array($data) || !is_array($data['errors'] ?? null)) {
+    private function parseViolations(
+        mixed $data,
+        AccountConfig $account,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
+        if (!is_array($data)) {
             return [];
         }
 
+        $scrubber = SecretRedactor::createScrubber($account, $extraSecrets);
         $violations = [];
-        foreach ($data['errors'] as $field => $messages) {
-            if (is_array($messages)) {
-                foreach ($messages as $msg) {
-                    if (is_scalar($msg)) {
-                        $violations[] = new ApiViolation((string) $field, SecretRedactor::scrubText((string) $msg, $account, $extraSecrets));
+        if (is_array($data['errors'] ?? null)) {
+            foreach ($data['errors'] as $field => $messages) {
+                $this->appendViolationMessages($violations, (string) $field, $messages, $scrubber);
+            }
+        }
+
+        if (is_array($data['erroritem'] ?? null)) {
+            foreach ($data['erroritem'] as $idx => $item) {
+                if (is_array($item)) {
+                    $itemIndex = PayloadCaster::toNullableString($item['index'] ?? null, trim: true) ?? (string) $idx;
+                    $field = PayloadCaster::toNullableString($item['field'] ?? null, trim: true);
+                    $message = PayloadCaster::toNullableString($item['message'] ?? $item['error'] ?? null, trim: true);
+                    if ($message !== null) {
+                        $label = $field !== null ? sprintf('items[%s].%s', $itemIndex, $field) : sprintf('items[%s]', $itemIndex);
+                        $violations[] = new ApiViolation($label, $scrubber($message));
+                        continue;
                     }
+                    foreach ($item as $subField => $subMsg) {
+                        if ($subField === 'index') {
+                            continue;
+                        }
+                        $this->appendViolationMessages($violations, sprintf('items[%s].%s', $itemIndex, (string) $subField), $subMsg, $scrubber);
+                    }
+                } elseif (is_scalar($item)) {
+                    $violations[] = new ApiViolation(sprintf('erroritem[%s]', (string) $idx), $scrubber(PayloadCaster::toString($item)));
                 }
-            } elseif (is_scalar($messages)) {
-                $violations[] = new ApiViolation((string) $field, SecretRedactor::scrubText((string) $messages, $account, $extraSecrets));
             }
         }
 
         return $violations;
+    }
+
+    /**
+     * @param list<ApiViolation>      $violations
+     * @param Closure(string): string $scrubber
+     */
+    private function appendViolationMessages(
+        array &$violations,
+        string $field,
+        mixed $messages,
+        Closure $scrubber,
+    ): void {
+        if (is_array($messages)) {
+            foreach ($messages as $msg) {
+                if (is_scalar($msg)) {
+                    $violations[] = new ApiViolation($field, $scrubber(PayloadCaster::toString($msg)));
+                }
+            }
+        } elseif (is_scalar($messages)) {
+            $violations[] = new ApiViolation($field, $scrubber(PayloadCaster::toString($messages)));
+        }
     }
 
     /**
@@ -336,8 +641,15 @@ final readonly class IysHttpClient implements IysHttpClientInterface
      *
      * @return array<array-key, mixed>
      */
-    private function summarizeRequest(AccountConfig $account, array $query, ?array $body, array $extraSecrets = []): array
-    {
+    private function summarizeRequest(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        array $query,
+        #[SensitiveParameter]
+        ?array $body,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         $summary = [];
         if ($query !== []) {
             $compactedQuery = $query;
@@ -356,6 +668,11 @@ final readonly class IysHttpClient implements IysHttpClientInterface
                 $compactedBody[$listKey] = sprintf('[%d %s]', count($compactedBody[$listKey]), $listKey);
             }
         }
+        foreach (['webhookUrl', 'url'] as $urlKey) {
+            if (is_string($compactedBody[$urlKey] ?? null)) {
+                $compactedBody[$urlKey] = SecretRedactor::redactUrlQuery($compactedBody[$urlKey]);
+            }
+        }
         $summary['body'] = SecretRedactor::redactObject($compactedBody, $account, $extraSecrets);
 
         return $summary;
@@ -367,8 +684,12 @@ final readonly class IysHttpClient implements IysHttpClientInterface
      *
      * @return array<array-key, mixed>
      */
-    private function summarizeResponse(AccountConfig $account, array $decoded, array $extraSecrets = []): array
-    {
+    private function summarizeResponse(
+        AccountConfig $account,
+        array $decoded,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): array {
         $summary = [];
         foreach (['success', 'errorCode', 'message', 'requestId'] as $key) {
             if (array_key_exists($key, $decoded)) {
@@ -377,16 +698,6 @@ final readonly class IysHttpClient implements IysHttpClientInterface
         }
 
         return SecretRedactor::redactObject($summary, $account, $extraSecrets);
-    }
-
-    /**
-     * @param array<array<string>> $headers
-     */
-    private function extractHeader(array $headers, string $name): ?string
-    {
-        $values = $headers[$name] ?? null;
-
-        return is_array($values) && isset($values[0]) && trim($values[0]) !== '' ? trim($values[0]) : null;
     }
 
     /**
@@ -430,15 +741,5 @@ final readonly class IysHttpClient implements IysHttpClientInterface
             requestSummary: $requestSummary,
             responseSummary: $responseSummary,
         ));
-    }
-
-    private function isTelemetryEnabled(): bool
-    {
-        return $this->recorder !== null && $this->recorder->isEnabled();
-    }
-
-    private function now(): DateTimeImmutable
-    {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
     }
 }

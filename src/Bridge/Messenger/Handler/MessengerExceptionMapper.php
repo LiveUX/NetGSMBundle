@@ -9,8 +9,6 @@ use LiveUX\NetgsmBundle\Exception\AuthenticationException;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Exception\ForbiddenException;
 use LiveUX\NetgsmBundle\Exception\InvalidPhoneNumberException;
-use LiveUX\NetgsmBundle\Exception\NetgsmExceptionInterface;
-use LiveUX\NetgsmBundle\Exception\RateLimitException;
 use LiveUX\NetgsmBundle\Exception\ValidationException;
 use ReflectionClass;
 use Symfony\Component\Messenger\Exception\RecoverableMessageHandlingException;
@@ -26,6 +24,11 @@ use Throwable;
  */
 final class MessengerExceptionMapper
 {
+    /** @var ReflectionClass<RecoverableMessageHandlingException>|null */
+    private static ?ReflectionClass $recoverableReflection = null;
+
+    private static ?bool $supportsBoundedRetry = null;
+
     /**
      * @template T
      *
@@ -37,28 +40,14 @@ final class MessengerExceptionMapper
     {
         try {
             return $operation();
-        } catch (RateLimitException $e) {
-            if ($e->isRetryable()) {
-                throw self::toRetryableOrRethrow($e, $e->retryAfter);
-            }
-
-            throw new UnrecoverableMessageHandlingException($e->getMessage(), (int) $e->getCode(), $e);
-        } catch (AuthenticationException $e) {
-            if ($e->isRetryable()) {
-                throw self::toRetryableOrRethrow($e, $e->retryAfter);
-            }
-
-            throw new UnrecoverableMessageHandlingException($e->getMessage(), (int) $e->getCode(), $e);
         } catch (ConfigurationException|InvalidPhoneNumberException|ValidationException|ForbiddenException $e) {
             throw new UnrecoverableMessageHandlingException($e->getMessage(), (int) $e->getCode(), $e);
-        } catch (ApiException $e) {
+        } catch (AuthenticationException|ApiException $e) {
             if ($e->isRetryable()) {
                 throw self::toRetryableOrRethrow($e, $e->retryAfter);
             }
 
             throw new UnrecoverableMessageHandlingException($e->getMessage(), (int) $e->getCode(), $e);
-        } catch (NetgsmExceptionInterface $e) {
-            throw $e;
         }
     }
 
@@ -70,10 +59,13 @@ final class MessengerExceptionMapper
      */
     private static function toRetryableOrRethrow(Throwable $exception, ?int $retryAfterSeconds): Throwable
     {
-        $reflection = new ReflectionClass(RecoverableMessageHandlingException::class);
-        $paramCount = $reflection->getConstructor()?->getNumberOfParameters() ?? 3;
+        if (self::$recoverableReflection === null) {
+            self::$recoverableReflection = new ReflectionClass(RecoverableMessageHandlingException::class);
+            $paramCount = self::$recoverableReflection->getConstructor()?->getNumberOfParameters() ?? 3;
+            self::$supportsBoundedRetry = $paramCount >= 5;
+        }
 
-        if ($paramCount < 5) {
+        if (self::$supportsBoundedRetry !== true) {
             return $exception;
         }
 
@@ -82,7 +74,7 @@ final class MessengerExceptionMapper
             : null;
 
         /** @var RecoverableMessageHandlingException $recoverable */
-        $recoverable = $reflection->newInstanceArgs([
+        $recoverable = self::$recoverableReflection->newInstanceArgs([
             $exception->getMessage(),
             (int) $exception->getCode(),
             $exception,

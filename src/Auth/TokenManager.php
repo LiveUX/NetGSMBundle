@@ -4,15 +4,20 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Auth;
 
-use DateTimeImmutable;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Event\TokenRefreshedEvent;
 use LiveUX\NetgsmBundle\Exception\AuthenticationException;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
+use LiveUX\NetgsmBundle\Exception\TransportException;
+use LiveUX\NetgsmBundle\Http\HttpTransportHelper;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
+use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Psr\Cache\CacheItemPoolInterface;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Lock\LockInterface;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
@@ -22,17 +27,24 @@ use Throwable;
  *
  * Because Netgsm invalidates the previous access token whenever `/token/refresh` is called,
  * this manager implements double-checked locking (when `symfony/lock` is available) backed by
- * a shared PSR-6 cache pool so concurrent PHP workers share a single active token without
- * invalidating one another.
+ * a shared PSR-6 cache pool, non-blocking soft-leeway refresh with transient outage fallback,
+ * and PSR-6 poll-first peer waiting on hard expiry so concurrent PHP workers never stampede.
  */
 final class TokenManager implements TokenManagerInterface, ResetInterface
 {
     private const int CACHE_RETENTION_BUFFER_SECONDS = 2592000; // 30 days to retain rotated refresh_token
     private const float MIN_LOCK_TTL_SECONDS = 30.0;
+    private const int HARD_EXPIRY_SAFETY_SECONDS = 5;
     private const int MAX_MEMORY_TOKENS = 64;
 
     /** @var array<string, Token> */
     private array $memoryTokens = [];
+
+    /** @var array<string, true> */
+    private array $pinnedMemoryKeys = [];
+
+    /** @var array<string, array{signature: string, token: Token}> */
+    private array $hydratedCache = [];
 
     public function __construct(
         private readonly AuthClientInterface $authClient,
@@ -46,36 +58,52 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
 
     public function getAccessToken(AccountConfig $account, ?string $scope = null): string
     {
-        if ($account->hasStaticAccessToken()) {
-            return (string) $account->accessToken;
+        if ($account->accessToken !== null) {
+            return $account->accessToken;
         }
 
         $effectiveScope = $this->resolveScope($account, $scope);
-        $now = $this->now();
-        $cached = $this->readToken($account, $effectiveScope);
-        if ($cached !== null && !$cached->isExpired($now, $account->tokenLeeway)) {
-            return $cached->accessToken;
+        $nowTs = $this->nowTimestamp();
+        $cacheKey = $this->buildCacheKey($account, $effectiveScope);
+
+        $l1Token = $this->getFromMemory($cacheKey);
+        if ($l1Token !== null) {
+            if (!$l1Token->isExpiredAtTimestamp($nowTs, $account->tokenLeeway)) {
+                return $l1Token->accessToken;
+            }
+            // Stale L1 entry: check L2 PSR-6 once without locking in case a sibling worker already rotated the token.
+            $candidate = $this->readToken($account, $effectiveScope, bypassMemory: true);
+        } else {
+            $candidate = $this->readToken($account, $effectiveScope);
         }
 
-        return $this->refreshWithLock($account, $effectiveScope, null)->accessToken;
+        if ($candidate !== null && !$candidate->isExpiredAtTimestamp($nowTs, $account->tokenLeeway)) {
+            return $candidate->accessToken;
+        }
+
+        return $this->refreshWithLock($account, $effectiveScope, null, $candidate ?? $l1Token)->accessToken;
     }
 
-    public function refreshAfterUnauthorized(AccountConfig $account, string $rejectedAccessToken, ?string $scope = null): string
-    {
-        if ($account->hasStaticAccessToken()) {
-            return (string) $account->accessToken;
+    public function refreshAfterUnauthorized(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        string $rejectedAccessToken,
+        ?string $scope = null,
+    ): string {
+        if ($account->accessToken !== null) {
+            return $account->accessToken;
         }
 
         $effectiveScope = $this->resolveScope($account, $scope);
 
-        return $this->refreshWithLock($account, $effectiveScope, $rejectedAccessToken)->accessToken;
+        return $this->refreshWithLock($account, $effectiveScope, $rejectedAccessToken, null)->accessToken;
     }
 
     public function invalidate(AccountConfig $account, ?string $scope = null): void
     {
         $effectiveScope = $this->resolveScope($account, $scope);
         $cacheKey = $this->buildCacheKey($account, $effectiveScope);
-        unset($this->memoryTokens[$cacheKey]);
+        unset($this->memoryTokens[$cacheKey], $this->pinnedMemoryKeys[$cacheKey], $this->hydratedCache[$cacheKey]);
 
         if ($this->cachePool === null) {
             return;
@@ -86,77 +114,247 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
         } catch (Throwable $e) {
             $this->logger?->warning('Failed to delete cached Netgsm token from PSR-6 pool.', [
                 'account' => $account->name,
-                'error' => $e->getMessage(),
+                'error' => SecretRedactor::sanitizeLogScalar($e->getMessage(), $account),
             ]);
         }
     }
 
+    /**
+     * Clears worker-local L1 memory cache when backed by a shared PSR-6 pool so sibling rotations are picked up.
+     * Preserves `$hydratedCache` signatures so unchanged PSR-6 arrays skip regex/DateTimeImmutable re-hydration,
+     * and preserves `$memoryTokens` when `cache_pool` is explicitly `null` to retain rotated `refresh_token`s.
+     */
     public function reset(): void
     {
         if ($this->cachePool !== null) {
             $this->memoryTokens = [];
+            $this->pinnedMemoryKeys = [];
         }
     }
 
-    private function refreshWithLock(AccountConfig $account, string $scope, ?string $rejectedAccessToken): Token
-    {
+    private function refreshWithLock(
+        AccountConfig $account,
+        string $scope,
+        #[SensitiveParameter]
+        ?string $rejectedAccessToken,
+        ?Token $preLockCandidate,
+    ): Token {
         $this->assertCanAuthenticate($account, $scope);
 
-        $lockTtl = max(self::MIN_LOCK_TTL_SECONDS, $account->timeout * 2.0 + 10.0);
-        $lock = null;
-        $acquired = false;
+        $usableLeewayFallback = ($rejectedAccessToken === null && $preLockCandidate !== null && !$preLockCandidate->isHardExpiredAtTimestamp($this->nowTimestamp(), self::HARD_EXPIRY_SAFETY_SECONDS))
+            ? $preLockCandidate
+            : null;
 
-        if ($this->lockFactory !== null) {
-            try {
-                $lock = $this->lockFactory->createLock('liveux_netgsm.token_lock.' . $account->getCacheFingerprint($scope), $lockTtl);
-                $acquired = $lock->acquire(true);
-            } catch (Throwable $e) {
-                $this->logger?->warning('Failed to acquire distributed Netgsm token lock; proceeding without lock.', [
-                    'account' => $account->name,
-                    'error' => $e->getMessage(),
-                ]);
-            }
+        if ($this->lockFactory === null) {
+            return $this->performDoubleCheckedRefresh($account, $scope, $rejectedAccessToken, $usableLeewayFallback);
+        }
+
+        [$lock, $acquired, $polledToken] = $this->acquireOrCoordinateWithPeer($account, $scope, $rejectedAccessToken, $usableLeewayFallback);
+        if ($polledToken !== null) {
+            return $polledToken;
         }
 
         try {
-            return $this->performDoubleCheckedRefresh($account, $scope, $rejectedAccessToken);
+            return $this->performDoubleCheckedRefresh($account, $scope, $rejectedAccessToken, $usableLeewayFallback);
         } finally {
             if ($lock !== null && $acquired) {
-                try {
-                    $lock->release();
-                } catch (Throwable $e) {
-                    $this->logger?->warning('Failed to release distributed Netgsm token lock.', [
-                        'account' => $account->name,
-                        'error' => $e->getMessage(),
-                    ]);
-                }
+                $this->releaseLockSafely($lock, $account);
             }
         }
     }
 
-    private function performDoubleCheckedRefresh(AccountConfig $account, string $scope, ?string $rejectedAccessToken): Token
+    /**
+     * Attempts non-blocking lock acquisition first:
+     * - If another worker holds the lock during the soft leeway window, returns `$usableLeewayFallback` in 0ms.
+     * - If hard-expired or 401-rejected, polls PSR-6 with jittered sleeps so waiting workers pick up the peer's fresh token directly.
+     *
+     * @return array{0: ?LockInterface, 1: bool, 2: ?Token}
+     */
+    private function acquireOrCoordinateWithPeer(
+        AccountConfig $account,
+        string $scope,
+        #[SensitiveParameter]
+        ?string $rejectedAccessToken,
+        ?Token $usableLeewayFallback,
+    ): array {
+        $lockTtl = $this->computeLockTtl($account, $scope);
+        $lockName = 'liveux_netgsm.token_lock.' . $account->getCacheFingerprint($scope);
+
+        try {
+            $lock = $this->lockFactory?->createLock($lockName, $lockTtl);
+            if ($lock === null) {
+                return [null, false, null];
+            }
+
+            if ($lock->acquire(false)) {
+                return [$lock, true, null];
+            }
+
+            if ($usableLeewayFallback !== null) {
+                return [null, false, $usableLeewayFallback];
+            }
+
+            return $this->waitForPeerRefresh($lock, $account, $scope, $rejectedAccessToken);
+        } catch (Throwable $e) {
+            $this->logger?->warning('Failed to acquire distributed Netgsm token lock; proceeding without lock.', [
+                'account' => $account->name,
+                'error' => SecretRedactor::sanitizeLogScalar($e->getMessage(), $account),
+            ]);
+
+            return [null, false, null];
+        }
+    }
+
+    /**
+     * @return array{0: ?LockInterface, 1: bool, 2: ?Token}
+     */
+    private function waitForPeerRefresh(
+        LockInterface $lock,
+        AccountConfig $account,
+        string $scope,
+        #[SensitiveParameter]
+        ?string $rejectedAccessToken,
+    ): array {
+        $maxWaitSeconds = min($account->timeout, 10.0);
+        $deadline = microtime(true) + $maxWaitSeconds;
+
+        while (microtime(true) < $deadline) {
+            usleep(random_int(25_000, 65_000));
+
+            $shared = $this->readToken($account, $scope, bypassMemory: true);
+            if ($this->isUsableSharedToken($shared, $account->tokenLeeway, $rejectedAccessToken)) {
+                /** @var Token $shared */
+                return [null, false, $shared];
+            }
+
+            if ($lock->acquire(false)) {
+                return [$lock, true, null];
+            }
+        }
+
+        $acquired = $lock->acquire(true);
+
+        return [$lock, $acquired, null];
+    }
+
+    private function isUsableSharedToken(?Token $token, int $leewaySeconds, #[SensitiveParameter] ?string $rejectedAccessToken): bool
     {
-        $now = $this->now();
-        // Force read from shared cache pool in case a sibling worker refreshed while we waited for the lock.
+        if ($token === null || $token->isExpiredAtTimestamp($this->nowTimestamp(), $leewaySeconds)) {
+            return false;
+        }
+
+        return $rejectedAccessToken === null || $token->accessToken !== $rejectedAccessToken;
+    }
+
+    private function computeLockTtl(AccountConfig $account, string $scope): float
+    {
+        $maxAttempts = 1;
+        if ($account->hasApiKey($scope)) {
+            ++$maxAttempts;
+        }
+        if ($this->supportsPasswordGrant($account) && $account->hasCredentials()) {
+            ++$maxAttempts;
+        }
+
+        return max(self::MIN_LOCK_TTL_SECONDS, $account->timeout * (float) $maxAttempts + 5.0);
+    }
+
+    private function releaseLockSafely(LockInterface $lock, AccountConfig $account): void
+    {
+        try {
+            $lock->release();
+        } catch (Throwable $e) {
+            $this->logger?->warning('Failed to release distributed Netgsm token lock.', [
+                'account' => $account->name,
+                'error' => SecretRedactor::sanitizeLogScalar($e->getMessage(), $account),
+            ]);
+        }
+    }
+
+    private function performDoubleCheckedRefresh(
+        AccountConfig $account,
+        string $scope,
+        #[SensitiveParameter]
+        ?string $rejectedAccessToken,
+        ?Token $usableLeewayFallback,
+    ): Token {
+        $now = HttpTransportHelper::now($this->clock);
         $current = $this->readToken($account, $scope, bypassMemory: true);
 
         if ($current !== null && !$current->isExpired($now, $account->tokenLeeway)) {
             if ($rejectedAccessToken === null || $current->accessToken !== $rejectedAccessToken) {
-                $this->storeInMemory($this->buildCacheKey($account, $scope), $current);
+                $this->storeInMemory($this->buildCacheKey($account, $scope), $current, $account->name === 'default');
 
                 return $current;
             }
         }
 
-        [$freshToken, $grantType] = $this->fetchFreshToken($account, $scope, $current);
-        $this->storeToken($account, $scope, $freshToken);
+        try {
+            [$freshToken, $grantType] = $this->fetchFreshToken($account, $scope, $current);
+        } catch (Throwable $e) {
+            $fallback = $this->resolveTransientOutageFallback($e, $account, $current ?? $usableLeewayFallback, $rejectedAccessToken, $now->getTimestamp());
+            if ($fallback !== null) {
+                return $fallback;
+            }
 
+            // Mark a known 401-rejected access token as expired while retaining its rotated refreshToken for the next attempt.
+            if ($rejectedAccessToken !== null && $current !== null && $current->accessToken === $rejectedAccessToken) {
+                $this->storeToken($account, $scope, new Token(
+                    accessToken: $current->accessToken,
+                    tokenType: $current->tokenType,
+                    expiresIn: $current->expiresIn,
+                    expiresAt: $now->modify('-1 second'),
+                    refreshToken: $current->refreshToken,
+                    scope: $current->scope,
+                    userId: $current->userId,
+                    subUserId: $current->subUserId,
+                ));
+            }
+
+            throw $e;
+        }
+
+        $this->storeToken($account, $scope, $freshToken);
+        $this->notifyTokenRefreshed($account, $freshToken, $grantType);
+
+        return $freshToken;
+    }
+
+    private function resolveTransientOutageFallback(
+        Throwable $exception,
+        AccountConfig $account,
+        ?Token $candidate,
+        #[SensitiveParameter]
+        ?string $rejectedAccessToken,
+        int $nowTimestamp,
+    ): ?Token {
+        if ($rejectedAccessToken !== null || $candidate === null || $candidate->isHardExpiredAtTimestamp($nowTimestamp, self::HARD_EXPIRY_SAFETY_SECONDS)) {
+            return null;
+        }
+
+        $isTransient = $exception instanceof TransportException
+            || ($exception instanceof AuthenticationException && $exception->isRetryable());
+
+        if (!$isTransient) {
+            return null;
+        }
+
+        $this->logger?->warning('Netgsm proactive token refresh failed during leeway window; continuing with still-valid cached token.', [
+            'account' => $account->name,
+            'error' => SecretRedactor::sanitizeLogScalar($exception->getMessage(), $account),
+        ]);
+
+        return $candidate;
+    }
+
+    private function notifyTokenRefreshed(AccountConfig $account, Token $freshToken, string $grantType): void
+    {
         $this->logger?->info('Netgsm Bearer token refreshed.', [
             'account' => $account->name,
             'sandbox' => $account->sandbox,
             'grant_type' => $grantType,
             'expires_in' => $freshToken->expiresIn,
-            'scope' => $freshToken->scope,
+            'scope' => SecretRedactor::sanitizeLogScalar($freshToken->scope, $account),
         ]);
 
         $this->eventDispatcher?->dispatch(new TokenRefreshedEvent(
@@ -169,8 +367,6 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
             userId: $freshToken->userId,
             subUserId: $freshToken->subUserId,
         ));
-
-        return $freshToken;
     }
 
     /**
@@ -204,7 +400,9 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
     private function refreshWithFallback(
         AccountConfig $account,
         string $scope,
+        #[SensitiveParameter]
         string $refreshCandidate,
+        #[SensitiveParameter]
         ?string $effectiveApiKey,
         bool $canUsePasswordGrant,
     ): array {
@@ -270,8 +468,11 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
     {
         $cacheKey = $this->buildCacheKey($account, $scope);
 
-        if (!$bypassMemory && isset($this->memoryTokens[$cacheKey])) {
-            return $this->memoryTokens[$cacheKey];
+        if (!$bypassMemory) {
+            $memoryHit = $this->getFromMemory($cacheKey);
+            if ($memoryHit !== null) {
+                return $memoryHit;
+            }
         }
 
         if ($this->cachePool === null) {
@@ -281,34 +482,88 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
         try {
             $item = $this->cachePool->getItem($cacheKey);
             if (!$item->isHit()) {
-                return null;
+                return $this->memoryTokens[$cacheKey] ?? null;
             }
 
             $raw = $item->get();
             if (!is_array($raw)) {
-                return null;
+                return $this->memoryTokens[$cacheKey] ?? null;
             }
 
-            $token = Token::fromCacheArray($raw);
+            $token = $this->hydrateCachedToken($cacheKey, $raw);
             if ($token !== null) {
-                $this->storeInMemory($cacheKey, $token);
+                $this->storeInMemory($cacheKey, $token, $account->name === 'default');
+
+                return $token;
             }
 
-            return $token;
+            return $this->memoryTokens[$cacheKey] ?? null;
         } catch (Throwable $e) {
             $this->logger?->warning('Failed to read cached Netgsm token from PSR-6 pool.', [
                 'account' => $account->name,
-                'error' => $e->getMessage(),
+                'error' => SecretRedactor::sanitizeLogScalar($e->getMessage(), $account),
             ]);
 
             return $this->memoryTokens[$cacheKey] ?? null;
         }
     }
 
+    /**
+     * @param array<array-key, mixed> $raw
+     */
+    private function hydrateCachedToken(string $cacheKey, #[SensitiveParameter] array $raw): ?Token
+    {
+        $signature = $this->buildCacheArraySignature($raw);
+        if ($signature !== null && isset($this->hydratedCache[$cacheKey]) && $this->hydratedCache[$cacheKey]['signature'] === $signature) {
+            return $this->hydratedCache[$cacheKey]['token'];
+        }
+
+        /** @var array<string, mixed> $raw */
+        $token = Token::fromCacheArray($raw);
+        if ($token !== null && $signature !== null) {
+            $this->rememberHydratedToken($cacheKey, $signature, $token);
+        }
+
+        return $token;
+    }
+
+    /**
+     * @param array<array-key, mixed> $raw
+     */
+    private function buildCacheArraySignature(#[SensitiveParameter] array $raw): ?string
+    {
+        $accessToken = $raw['access_token'] ?? null;
+        $expiresAt = $raw['expires_at'] ?? null;
+        if (!is_string($accessToken) || (!is_int($expiresAt) && !is_string($expiresAt))) {
+            return null;
+        }
+
+        $refresh = is_string($raw['refresh_token'] ?? null) ? $raw['refresh_token'] : '';
+
+        return hash('sha256', $accessToken . "\0" . (string) $expiresAt . "\0" . $refresh);
+    }
+
+    private function rememberHydratedToken(string $cacheKey, string $signature, Token $token): void
+    {
+        if (isset($this->hydratedCache[$cacheKey])) {
+            unset($this->hydratedCache[$cacheKey]);
+        } elseif (count($this->hydratedCache) >= self::MAX_MEMORY_TOKENS) {
+            unset($this->hydratedCache[array_key_first($this->hydratedCache)]);
+        }
+
+        $this->hydratedCache[$cacheKey] = ['signature' => $signature, 'token' => $token];
+    }
+
     private function storeToken(AccountConfig $account, string $scope, Token $token): void
     {
         $cacheKey = $this->buildCacheKey($account, $scope);
-        $this->storeInMemory($cacheKey, $token);
+        $this->storeInMemory($cacheKey, $token, $account->name === 'default');
+
+        $cacheArray = $token->toCacheArray();
+        $signature = $this->buildCacheArraySignature($cacheArray);
+        if ($signature !== null) {
+            $this->rememberHydratedToken($cacheKey, $signature, $token);
+        }
 
         if ($this->cachePool === null) {
             return;
@@ -316,7 +571,7 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
 
         try {
             $item = $this->cachePool->getItem($cacheKey);
-            $item->set($token->toCacheArray());
+            $item->set($cacheArray);
             $safeTtl = min($token->expiresIn, \PHP_INT_MAX - 86400) + 86400;
             $item->expiresAfter(max($safeTtl, self::CACHE_RETENTION_BUFFER_SECONDS));
             if (!$this->cachePool->save($item)) {
@@ -325,32 +580,64 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
                 ]);
             }
         } catch (Throwable $e) {
+            $extraSecrets = array_values(array_filter(
+                [$token->accessToken, $token->refreshToken],
+                static fn (?string $s): bool => $s !== null && $s !== '',
+            ));
             $this->logger?->warning('Failed to persist Netgsm token in PSR-6 pool.', [
                 'account' => $account->name,
-                'error' => $e->getMessage(),
+                'error' => SecretRedactor::sanitizeLogScalar($e->getMessage(), $account, 200, $extraSecrets),
             ]);
         }
     }
 
-    private function storeInMemory(string $cacheKey, Token $token): void
+    private function getFromMemory(string $cacheKey): ?Token
     {
-        if (!isset($this->memoryTokens[$cacheKey]) && count($this->memoryTokens) >= self::MAX_MEMORY_TOKENS) {
-            $oldestKey = array_key_first($this->memoryTokens);
-            if ($oldestKey !== null) {
-                unset($this->memoryTokens[$oldestKey]);
-            }
+        if (!isset($this->memoryTokens[$cacheKey])) {
+            return null;
+        }
+
+        $token = $this->memoryTokens[$cacheKey];
+        unset($this->memoryTokens[$cacheKey]);
+        $this->memoryTokens[$cacheKey] = $token;
+
+        return $token;
+    }
+
+    private function storeInMemory(string $cacheKey, Token $token, bool $pinAsDefault = false): void
+    {
+        if ($pinAsDefault) {
+            $this->pinnedMemoryKeys[$cacheKey] = true;
+        }
+
+        if (isset($this->memoryTokens[$cacheKey])) {
+            unset($this->memoryTokens[$cacheKey]);
+        } elseif (count($this->memoryTokens) >= self::MAX_MEMORY_TOKENS) {
+            $this->evictLeastRecentlyUsedMemoryToken();
         }
 
         $this->memoryTokens[$cacheKey] = $token;
     }
 
-    private function resolveScope(AccountConfig $account, ?string $scope): string
+    private function evictLeastRecentlyUsedMemoryToken(): void
     {
-        if ($scope !== null && trim($scope) !== '') {
-            return trim($scope);
+        foreach (array_keys($this->memoryTokens) as $key) {
+            if (!isset($this->pinnedMemoryKeys[$key])) {
+                unset($this->memoryTokens[$key]);
+
+                return;
+            }
         }
 
-        return $account->scope;
+        $oldestKey = array_key_first($this->memoryTokens);
+        if ($oldestKey !== null) {
+            unset($this->memoryTokens[$oldestKey], $this->pinnedMemoryKeys[$oldestKey]);
+        }
+    }
+
+    private function resolveScope(AccountConfig $account, ?string $scope): string
+    {
+        return PayloadCaster::toTrimmedStringOrNull($scope) ?? $account->scope;
     }
 
     private function buildCacheKey(AccountConfig $account, string $scope): string
@@ -358,8 +645,8 @@ final class TokenManager implements TokenManagerInterface, ResetInterface
         return 'liveux_netgsm_token_' . $account->getCacheFingerprint($scope);
     }
 
-    private function now(): DateTimeImmutable
+    private function nowTimestamp(): int
     {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
+        return $this->clock !== null ? $this->clock->now()->getTimestamp() : time();
     }
 }

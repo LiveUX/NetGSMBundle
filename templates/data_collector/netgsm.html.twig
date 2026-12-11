@@ -140,6 +140,9 @@
                             {% if (req.errorCode is not null and req.errorCode != '') or (req.errorMessage is not null and req.errorMessage != '') %}
                                 <div class="text-danger"><strong>{{ req.errorCode }}</strong> {{ req.errorMessage }}</div>
                             {% endif %}
+                            {% if req.requestSummary is not empty %}
+                                <div><small><strong>req:</strong></small> <code style="font-size:11px; word-break:break-word;">{{ req.requestSummary|json_encode(json_flags) }}</code></div>
+                            {% endif %}
                             {% if req.responseSummary is not empty %}
                                 <pre style="margin:0; font-size:11px; white-space:pre-wrap;">{{ req.responseSummary|json_encode(json_flags) }}</pre>
                             {% endif %}

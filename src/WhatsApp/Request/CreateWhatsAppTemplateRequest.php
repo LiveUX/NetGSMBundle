@@ -12,6 +12,8 @@ use LiveUX\NetgsmBundle\WhatsApp\Enum\WhatsAppTemplateCategory;
  */
 final readonly class CreateWhatsAppTemplateRequest
 {
+    public string $name;
+
     public string $language;
 
     /** @var list<array<string, mixed>> */
@@ -21,13 +23,14 @@ final readonly class CreateWhatsAppTemplateRequest
      * @param list<array<string, mixed>> $components Meta WhatsApp template component definitions
      */
     public function __construct(
-        public string $name,
+        string $name,
         public WhatsAppTemplateCategory $category,
         string $language,
         array $components,
     ) {
-        if (preg_match('/^[a-z0-9_]+\z/', $name) !== 1) {
-            throw new ConfigurationException('WhatsApp template name must match /^[a-z0-9_]+$/ (lowercase letters, digits, and underscores only).');
+        $trimmedName = trim($name);
+        if (preg_match('/^[a-z0-9_]{1,512}\z/', $trimmedName) !== 1) {
+            throw new ConfigurationException('WhatsApp template name must match /^[a-z0-9_]{1,512}$/ (lowercase letters, digits, and underscores only).');
         }
 
         $trimmedLanguage = trim($language);
@@ -35,11 +38,18 @@ final readonly class CreateWhatsAppTemplateRequest
             throw new ConfigurationException('CreateWhatsAppTemplateRequest language cannot be empty.');
         }
 
-        $normalizedComponents = array_values($components);
+        $normalizedComponents = array_is_list($components) ? $components : array_values($components);
         if ($normalizedComponents === []) {
             throw new ConfigurationException('CreateWhatsAppTemplateRequest requires at least one component definition.');
         }
+        foreach ($normalizedComponents as $component) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_array($component) || $component === [] || array_is_list($component)) {
+                throw new ConfigurationException('CreateWhatsAppTemplateRequest components must be non-empty associative arrays.');
+            }
+        }
 
+        $this->name = $trimmedName;
         $this->language = $trimmedLanguage;
         $this->components = $normalizedComponents;
     }

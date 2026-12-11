@@ -94,15 +94,17 @@ $messageBus->dispatch(new SendOtpMessage(
 ));
 ```
 
-## Symfony Web Profiler DataCollector
+## Symfony Web Profiler DataCollector & LiveUX Hub
 
-Aktif kernel'da `WebProfilerBundle` kayıtlı ve `kernel.debug = true` olduğunda otomatik etkinleşir, üretimde (`APP_ENV=prod`) otomatik kapanır. `liveux_netgsm.profiler.enabled: true` açıkça ayarlandığında `WebTestCase` içinde `FrameworkBundle` profiler'ı ile de çalışır.
+Aktif kernel'da `WebProfilerBundle` kayıtlı ve `kernel.debug = true` olduğunda otomatik etkinleşir, üretimde (`APP_ENV=prod`) ise sıfır bellek ve servis yüküyle otomatik kapanır. `liveux_netgsm.profiler.enabled: true` açıkça ayarlandığında `WebTestCase` içinde `FrameworkBundle` profiler'ı ile de çalışır.
+
+Projede birden fazla LiveUX paketi bulunduğunda `LiveUXHubDataCollector` (`LiveUXProfilerHubPass`), `liveux.profiler_panel` etiketli tüm panelleri tek bir birleşik **LiveUX** Debug Toolbar rozeti ve Profiler sol menüsü altında otomatik toplar.
 
 Symfony Debug Toolbar ve Profiler panelinde tüm 7 Netgsm servisi için:
 - Her hesap için `LIVE` / `SANDBOX` etiketi
 - Servis grubu (`auth`, `sms`, `iys`, `whatsapp`, `voice`, `fax`, `landline`), HTTP metodu, uç nokta, durum kodu ve ms cinsinden gecikme süresi
 - Dönen `jobId`, hata `requestId` ve `RateLimit-*` başlıkları
-- `Authorization`, `access_token`, `refresh_token`, `password`, webhook başlıkları ve OTP mesaj gövdelerinin otomatik maskelenmesi
+- `Authorization`, `access_token`, `refresh_token`, `password`, `pin`, webhook başlıkları/sorgu anahtarları, SMS OTP mesaj gövdeleri ve WhatsApp doğrulama şablonu parametrelerinin otomatik maskelenmesi (`VarDumperRedactor` üzerinden Symfony `VarDumper` nesne dökümleri dahil)
 
 ## CLI Konsol Komutları (Tüm 9 Komut)
 

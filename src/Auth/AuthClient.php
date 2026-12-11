@@ -11,6 +11,7 @@ use LiveUX\NetgsmBundle\Enum\AuthErrorCode;
 use LiveUX\NetgsmBundle\Exception\AuthenticationException;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Exception\TransportException;
+use LiveUX\NetgsmBundle\Http\HttpTransportHelper;
 use LiveUX\NetgsmBundle\Http\RateLimitInfo;
 use LiveUX\NetgsmBundle\Http\RecordedRequest;
 use LiveUX\NetgsmBundle\Http\RequestRecorderInterface;
@@ -18,6 +19,7 @@ use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -34,7 +36,7 @@ final readonly class AuthClient implements AuthClientInterface
     ) {
     }
 
-    public function refreshToken(AccountConfig $account, string $refreshToken): Token
+    public function refreshToken(AccountConfig $account, #[SensitiveParameter] string $refreshToken): Token
     {
         $trimmedToken = trim($refreshToken);
         if ($trimmedToken === '') {
@@ -50,8 +52,13 @@ final readonly class AuthClient implements AuthClientInterface
         );
     }
 
-    public function issueToken(AccountConfig $account, string $username, string $password, string $scope = 'sms'): Token
-    {
+    public function issueToken(
+        AccountConfig $account,
+        string $username,
+        #[SensitiveParameter]
+        string $password,
+        string $scope = 'sms',
+    ): Token {
         $trimmedUsername = trim($username);
         $trimmedScope = trim($scope);
 
@@ -88,13 +95,16 @@ final readonly class AuthClient implements AuthClientInterface
     private function requestToken(
         AccountConfig $account,
         string $path,
+        #[SensitiveParameter]
         array $payload,
         array $redactedRequest,
+        #[SensitiveParameter]
         array $extraSecrets = [],
     ): Token {
-        $url = rtrim($account->getEffectiveAuthBaseUrl(), '/') . '/' . ltrim($path, '/');
-        $startedAt = microtime(true);
-        $now = $this->now();
+        $url = rtrim($account->getEffectiveAuthBaseUrl(), '/') . '/' . HttpTransportHelper::assertSafePath($path, 'Auth');
+        $telemetryEnabled = HttpTransportHelper::isTelemetryEnabled($this->recorder);
+        $startedAt = $telemetryEnabled ? microtime(true) : 0.0;
+        $now = HttpTransportHelper::now($this->clock);
         $jsonBody = $this->encodePayload($payload);
 
         try {
@@ -104,14 +114,25 @@ final readonly class AuthClient implements AuthClientInterface
                     'Content-Type' => 'application/json',
                 ],
                 'body' => $jsonBody,
+                'buffer' => false,
+                'max_redirects' => 0,
                 'timeout' => $account->timeout,
+                'max_duration' => HttpTransportHelper::defaultMaxDuration($account->timeout),
             ]);
 
             $statusCode = $response->getStatusCode();
-            $headers = $response->getHeaders(false);
-            $rawBody = $response->getContent(false);
+            $headers = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300) ? $response->getHeaders(false) : [];
+            $rawBody = HttpTransportHelper::readBoundedResponse(
+                $this->httpClient,
+                $response,
+                $account->timeout,
+                HttpTransportHelper::MAX_AUTH_RESPONSE_BYTES,
+                'Auth',
+                'POST',
+                $path,
+            );
         } catch (TransportExceptionInterface $e) {
-            $durationMs = (microtime(true) - $startedAt) * 1000.0;
+            $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
             $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
             $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
             $this->recordTelemetry($account, $path, 0, $durationMs, $now, false, null, 'TRANSPORT_ERROR', $safeMessage, null, $redactedRequest, null);
@@ -119,13 +140,17 @@ final readonly class AuthClient implements AuthClientInterface
             throw new TransportException(sprintf('Netgsm Auth API transport error on POST %s: %s', $path, $safeMessage), 0, $safePrevious);
         }
 
-        $durationMs = (microtime(true) - $startedAt) * 1000.0;
-        $rateLimit = RateLimitInfo::fromResponseHeaders($headers, $now);
+        $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
+        $rateLimit = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300)
+            ? RateLimitInfo::fromResponseHeaders($headers, $now)
+            : null;
 
         try {
-            $decoded = $this->decodeJsonBody($account, $rawBody, $statusCode, $path, $extraSecrets);
+            $decoded = HttpTransportHelper::decodeJsonBody($rawBody, $statusCode, 'POST', $path, 'Auth', 'detail', $account, $extraSecrets, allowEmpty2xx: true);
         } catch (TransportException $e) {
-            $this->recordTelemetry($account, $path, $statusCode, $durationMs, $now, false, $this->extractHeader($headers, 'x-thread-id'), 'INVALID_JSON', $e->getMessage(), $rateLimit, $redactedRequest, null);
+            $headers = $headers !== [] ? $headers : $response->getHeaders(false);
+            $rateLimit ??= RateLimitInfo::fromResponseHeaders($headers, $now);
+            $this->recordTelemetry($account, $path, $statusCode, $durationMs, $now, false, HttpTransportHelper::extractHeader($headers, 'x-thread-id'), 'INVALID_JSON', $e->getMessage(), $rateLimit, $redactedRequest, null);
 
             throw $e;
         }
@@ -137,33 +162,37 @@ final readonly class AuthClient implements AuthClientInterface
         try {
             $token = Token::fromApiResponse($decoded, $now);
         } catch (TransportException $e) {
-            $this->recordTelemetry($account, $path, $statusCode, $durationMs, $now, false, $this->extractHeader($headers, 'x-thread-id'), 'INVALID_TOKEN_RESPONSE', $e->getMessage(), $rateLimit, $redactedRequest, null);
+            $headers = $headers !== [] ? $headers : $response->getHeaders(false);
+            $rateLimit ??= RateLimitInfo::fromResponseHeaders($headers, $now);
+            $this->recordTelemetry($account, $path, $statusCode, $durationMs, $now, false, HttpTransportHelper::extractHeader($headers, 'x-thread-id'), 'INVALID_TOKEN_RESPONSE', $e->getMessage(), $rateLimit, $redactedRequest, null);
 
             throw $e;
         }
 
-        $this->recordTelemetry(
-            $account,
-            $path,
-            $statusCode,
-            $durationMs,
-            $now,
-            true,
-            $this->extractHeader($headers, 'x-thread-id'),
-            null,
-            null,
-            $rateLimit,
-            $redactedRequest,
-            [
-                'token_type' => $token->tokenType,
-                'expires_in' => $token->expiresIn,
-                'scope' => $token->scope,
-                'user_id' => $token->userId,
-                'sub_user_id' => $token->subUserId,
-                'access_token' => '[REDACTED]',
-                'refresh_token' => '[REDACTED]',
-            ],
-        );
+        if ($telemetryEnabled) {
+            $this->recordTelemetry(
+                $account,
+                $path,
+                $statusCode,
+                $durationMs,
+                $now,
+                true,
+                HttpTransportHelper::extractHeader($headers, 'x-thread-id'),
+                null,
+                null,
+                $rateLimit,
+                $redactedRequest,
+                [
+                    'token_type' => $token->tokenType,
+                    'expires_in' => $token->expiresIn,
+                    'scope' => $token->scope,
+                    'user_id' => $token->userId,
+                    'sub_user_id' => $token->subUserId,
+                    'access_token' => '[REDACTED]',
+                    'refresh_token' => '[REDACTED]',
+                ],
+            );
+        }
 
         return $token;
     }
@@ -171,7 +200,7 @@ final readonly class AuthClient implements AuthClientInterface
     /**
      * @param array<string, mixed> $payload
      */
-    private function encodePayload(array $payload): string
+    private function encodePayload(#[SensitiveParameter] array $payload): string
     {
         try {
             return json_encode($payload, JSON_THROW_ON_ERROR);
@@ -192,10 +221,12 @@ final readonly class AuthClient implements AuthClientInterface
         int $statusCode,
         float $durationMs,
         DateTimeImmutable $now,
+        #[SensitiveParameter]
         array $decoded,
         array $headers,
         ?RateLimitInfo $rateLimit,
         array $redactedRequest,
+        #[SensitiveParameter]
         array $extraSecrets = [],
     ): never {
         $exception = $this->buildAuthenticationException($account, $statusCode, $decoded, $headers, $rateLimit, $extraSecrets);
@@ -211,50 +242,18 @@ final readonly class AuthClient implements AuthClientInterface
             $exception->getMessage(),
             $rateLimit,
             $redactedRequest,
-            $this->recorder !== null && $this->recorder->isEnabled() ? SecretRedactor::redactObject($decoded, $account, $extraSecrets) : null,
+            HttpTransportHelper::isTelemetryEnabled($this->recorder) ? SecretRedactor::redactObject($decoded, $account, $extraSecrets) : null,
         );
         $this->logger?->warning('Netgsm Auth API rejected token request.', [
             'account' => $account->name,
             'sandbox' => $account->sandbox,
             'endpoint' => $path,
             'status' => $statusCode,
-            'code' => $exception->rawErrorCode,
-            'request_id' => $exception->requestId,
+            'code' => SecretRedactor::sanitizeLogScalar($exception->rawErrorCode, $account, 120, $extraSecrets),
+            'request_id' => SecretRedactor::sanitizeLogScalar($exception->requestId, $account, 120, $extraSecrets),
         ]);
 
         throw $exception;
-    }
-
-    /**
-     * @param list<string> $extraSecrets
-     *
-     * @return array<array-key, mixed>
-     */
-    private function decodeJsonBody(AccountConfig $account, string $rawBody, int $statusCode, string $path, array $extraSecrets = []): array
-    {
-        if (trim($rawBody) === '') {
-            return [];
-        }
-
-        try {
-            $decoded = json_decode($rawBody, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            if ($statusCode >= 400) {
-                return ['detail' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm Auth API returned invalid JSON (HTTP %d) on POST %s.', $statusCode, $path), $statusCode, $e);
-        }
-
-        if (!is_array($decoded)) {
-            if ($statusCode >= 400) {
-                return ['detail' => mb_substr(SecretRedactor::scrubText(trim($rawBody), $account, $extraSecrets), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm Auth API returned unexpected JSON payload type (HTTP %d) on POST %s.', $statusCode, $path), $statusCode);
-        }
-
-        return $decoded;
     }
 
     /**
@@ -265,21 +264,23 @@ final readonly class AuthClient implements AuthClientInterface
     private function buildAuthenticationException(
         AccountConfig $account,
         int $statusCode,
+        #[SensitiveParameter]
         array $data,
         array $headers,
         ?RateLimitInfo $rateLimit,
+        #[SensitiveParameter]
         array $extraSecrets = [],
     ): AuthenticationException {
-        $rawCode = $this->nullableString($data['code'] ?? null);
-        $rawTitle = $this->nullableString($data['title'] ?? null);
-        $rawDetail = $this->nullableString($data['detail'] ?? null);
-        $rawOauthDesc = $this->nullableString($data['error_description'] ?? null);
+        $rawCode = PayloadCaster::toTrimmedStringOrNull($data['code'] ?? null);
+        $rawTitle = PayloadCaster::toTrimmedStringOrNull($data['title'] ?? null);
+        $rawDetail = PayloadCaster::toTrimmedStringOrNull($data['detail'] ?? null);
+        $rawOauthDesc = PayloadCaster::toTrimmedStringOrNull($data['error_description'] ?? null);
 
         $title = $rawTitle !== null ? SecretRedactor::scrubText($rawTitle, $account, $extraSecrets) : null;
         $detail = $rawDetail !== null ? SecretRedactor::scrubText($rawDetail, $account, $extraSecrets) : null;
         $oauthErrorDescription = $rawOauthDesc !== null ? SecretRedactor::scrubText($rawOauthDesc, $account, $extraSecrets) : null;
 
-        $requestId = $this->nullableString($data['request_id'] ?? null) ?? $this->extractHeader($headers, 'x-thread-id');
+        $requestId = PayloadCaster::toTrimmedStringOrNull($data['request_id'] ?? null) ?? HttpTransportHelper::extractHeader($headers, 'x-thread-id');
         $retryAfter = PayloadCaster::toNullableInt($data['retry_after'] ?? null) ?? $rateLimit?->retryAfterSeconds;
 
         $summary = $detail ?? $title ?? sprintf('Netgsm authentication failed with HTTP %d', $statusCode);
@@ -293,14 +294,14 @@ final readonly class AuthClient implements AuthClientInterface
             errorCode: $rawCode !== null ? AuthErrorCode::tryFrom($rawCode) : null,
             rawErrorCode: $rawCode,
             requestId: $requestId,
-            problemType: $this->nullableString($data['type'] ?? null),
+            problemType: PayloadCaster::toTrimmedStringOrNull($data['type'] ?? null),
             title: $title,
             detail: $detail,
-            instance: $this->nullableString($data['instance'] ?? null),
-            oauthError: $this->nullableString($data['error'] ?? null),
+            instance: PayloadCaster::toTrimmedStringOrNull($data['instance'] ?? null),
+            oauthError: PayloadCaster::toTrimmedStringOrNull($data['error'] ?? null),
             oauthErrorDescription: $oauthErrorDescription,
             errors: $this->normalizeValidationErrors($data['errors'] ?? null, $account, $extraSecrets),
-            deniedScopes: $this->normalizeStringList($data['denied_scopes'] ?? null),
+            deniedScopes: PayloadCaster::toStringList($data['denied_scopes'] ?? null),
             retryAfter: $retryAfter,
             rateLimit: $rateLimit,
         );
@@ -311,64 +312,22 @@ final readonly class AuthClient implements AuthClientInterface
      *
      * @return array<string, list<string>>
      */
-    private function normalizeValidationErrors(mixed $raw, AccountConfig $account, array $extraSecrets): array
+    private function normalizeValidationErrors(mixed $raw, AccountConfig $account, #[SensitiveParameter] array $extraSecrets): array
     {
         if (!is_array($raw)) {
             return [];
         }
 
+        $scrubber = SecretRedactor::createScrubber($account, $extraSecrets);
         $result = [];
         foreach ($raw as $field => $messages) {
             if (!is_string($field) || !is_array($messages)) {
                 continue;
             }
-            $result[$field] = array_map(
-                static fn (string $msg): string => SecretRedactor::scrubText($msg, $account, $extraSecrets),
-                $this->normalizeStringList($messages),
-            );
+            $result[$field] = array_map($scrubber, PayloadCaster::toStringList($messages));
         }
 
         return $result;
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function normalizeStringList(mixed $raw): array
-    {
-        if (!is_array($raw)) {
-            return [];
-        }
-
-        $items = [];
-        foreach ($raw as $item) {
-            if (is_scalar($item)) {
-                $items[] = (string) $item;
-            }
-        }
-
-        return $items;
-    }
-
-    private function nullableString(mixed $value): ?string
-    {
-        if (!is_string($value)) {
-            return null;
-        }
-
-        $trimmed = trim($value);
-
-        return $trimmed === '' ? null : $trimmed;
-    }
-
-    /**
-     * @param array<array<string>> $headers
-     */
-    private function extractHeader(array $headers, string $name): ?string
-    {
-        $values = $headers[$name] ?? null;
-
-        return is_array($values) && isset($values[0]) && trim($values[0]) !== '' ? trim($values[0]) : null;
     }
 
     /**
@@ -411,10 +370,5 @@ final readonly class AuthClient implements AuthClientInterface
             requestSummary: $requestSummary,
             responseSummary: $responseSummary,
         ));
-    }
-
-    private function now(): DateTimeImmutable
-    {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
     }
 }

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\NetgsmBundle\Http;
 
 use DateTimeImmutable;
-use DateTimeZone;
+use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
 
 /**
@@ -40,7 +40,7 @@ final readonly class RateLimitInfo
         $limit = self::extractNonNegativeInt($headers, 'ratelimit-limit');
         $remaining = self::extractNonNegativeInt($headers, 'ratelimit-remaining');
         $reset = self::extractNonNegativeInt($headers, 'ratelimit-reset');
-        $policy = self::extractString($headers, 'ratelimit-policy');
+        $policy = HttpTransportHelper::extractHeader($headers, 'ratelimit-policy');
         $retryAfter = self::extractRetryAfter($headers, $now);
 
         if ($limit === null && $remaining === null && $reset === null && $policy === null && $retryAfter === null) {
@@ -61,7 +61,7 @@ final readonly class RateLimitInfo
      */
     private static function extractNonNegativeInt(array $headers, string $name): ?int
     {
-        $value = self::extractString($headers, $name);
+        $value = HttpTransportHelper::extractHeader($headers, $name);
         if ($value === null || !ctype_digit($value)) {
             return null;
         }
@@ -78,7 +78,7 @@ final readonly class RateLimitInfo
      */
     private static function extractRetryAfter(array $headers, ?DateTimeImmutable $now): ?int
     {
-        $value = self::extractString($headers, 'retry-after');
+        $value = HttpTransportHelper::extractHeader($headers, 'retry-after');
         if ($value === null) {
             return null;
         }
@@ -105,7 +105,7 @@ final readonly class RateLimitInfo
 
     private static function parseHttpDate(string $value): ?DateTimeImmutable
     {
-        $utc = new DateTimeZone('UTC');
+        $utc = DateTimeFormatter::utcTimeZone();
         foreach (self::HTTP_DATE_FORMATS as $format) {
             $parsed = DateTimeImmutable::createFromFormat($format, $value, $utc);
             $errors = DateTimeImmutable::getLastErrors();
@@ -115,20 +115,5 @@ final readonly class RateLimitInfo
         }
 
         return null;
-    }
-
-    /**
-     * @param array<array<string>> $headers
-     */
-    private static function extractString(array $headers, string $name): ?string
-    {
-        $values = $headers[$name] ?? null;
-        if (!is_array($values) || !isset($values[0])) {
-            return null;
-        }
-
-        $trimmed = trim($values[0]);
-
-        return $trimmed === '' ? null : $trimmed;
     }
 }

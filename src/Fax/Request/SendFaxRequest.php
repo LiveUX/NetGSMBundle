@@ -15,6 +15,9 @@ use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
  */
 final readonly class SendFaxRequest
 {
+    public const string REF_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}\z/';
+    private const string RECIPIENT_PATTERN = '/^\+?\d{7,16}\z/';
+
     public string $refId;
 
     /** @var list<string> */
@@ -34,15 +37,19 @@ final readonly class SendFaxRequest
         ?DateTimeInterface $stopAt = null,
     ) {
         $trimmedRefId = trim($refId);
-        if ($trimmedRefId === '') {
-            throw new ConfigurationException('SendFaxRequest requires a non-empty refId.');
+        if ($trimmedRefId === '' || preg_match(self::REF_ID_PATTERN, $trimmedRefId) !== 1) {
+            throw new ConfigurationException('SendFaxRequest requires a valid refId matching /^[A-Za-z0-9._-]{1,64}$/.');
         }
 
         $normalizedRecipients = [];
-        foreach (array_values($recipients) as $recipient) {
+        foreach ($recipients as $recipient) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_string($recipient)) {
+                throw new ConfigurationException('SendFaxRequest recipients must contain only strings.');
+            }
             $trimmedRecipient = trim($recipient);
-            if ($trimmedRecipient === '' || str_contains($trimmedRecipient, ',') || preg_match('/\s/', $trimmedRecipient) === 1) {
-                throw new ConfigurationException('SendFaxRequest recipients cannot be empty or contain commas/whitespace.');
+            if ($trimmedRecipient === '' || preg_match(self::RECIPIENT_PATTERN, $trimmedRecipient) !== 1) {
+                throw new ConfigurationException('SendFaxRequest recipients must be valid fax phone numbers (7-16 digits, optional leading "+") without commas or control characters.');
             }
             $normalizedRecipients[] = $trimmedRecipient;
         }
@@ -59,8 +66,8 @@ final readonly class SendFaxRequest
         $this->startAt = $startAt !== null ? DateTimeFormatter::toTurkeyTime($startAt) : null;
         $this->stopAt = $stopAt !== null ? DateTimeFormatter::toTurkeyTime($stopAt) : null;
 
-        if ($this->startAt !== null && $this->stopAt !== null && $this->stopAt <= $this->startAt) {
-            throw new ConfigurationException('SendFaxRequest stopAt must be later than startAt.');
+        if ($this->startAt !== null && $this->stopAt !== null && ($this->stopAt <= $this->startAt || $this->stopAt->format('YmdHi') <= $this->startAt->format('YmdHi'))) {
+            throw new ConfigurationException('SendFaxRequest stopAt must be at least 1 minute later than startAt (Netgsm Fax evaluates schedules at minute precision).');
         }
     }
 }

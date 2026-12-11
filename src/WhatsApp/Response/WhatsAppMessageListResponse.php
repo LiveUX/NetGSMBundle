@@ -28,6 +28,9 @@ final readonly class WhatsAppMessageListResponse
     public static function fromArray(array $payload): self
     {
         $data = is_array($payload['data'] ?? null) ? $payload['data'] : $payload;
+        if (is_array($data['data'] ?? null) && !isset($data['rows'])) {
+            $data = $data['data'];
+        }
         $rows = [];
 
         if (is_array($data['rows'] ?? null)) {

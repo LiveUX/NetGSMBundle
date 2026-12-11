@@ -7,15 +7,17 @@ namespace LiveUX\NetgsmBundle\Http;
 use Symfony\Contracts\Service\ResetInterface;
 
 /**
- * In-memory request telemetry recorder with bounded capacity to prevent unbounded memory growth
+ * O(1) ring-buffer request telemetry recorder with bounded capacity to prevent unbounded memory growth
  * in long-running Messenger workers or CLI scripts while preserving exact aggregate counters.
  */
 final class InMemoryRequestRecorder implements RequestRecorderInterface, ResetInterface
 {
     public const int MAX_RECORDS = 100;
 
-    /** @var list<RecordedRequest> */
+    /** @var array<int, RecordedRequest> */
     private array $records = [];
+
+    private int $head = 0;
 
     private int $totalRequestCount = 0;
 
@@ -47,17 +49,30 @@ final class InMemoryRequestRecorder implements RequestRecorderInterface, ResetIn
         }
         $this->totalDurationMs += $entry->durationMs;
 
-        if (count($this->records) >= self::MAX_RECORDS) {
-            array_shift($this->records);
-            ++$this->droppedCount;
+        if (count($this->records) < self::MAX_RECORDS) {
+            $this->records[] = $entry;
+
+            return;
         }
 
-        $this->records[] = $entry;
+        $this->records[$this->head] = $entry;
+        $this->head = ($this->head + 1) % self::MAX_RECORDS;
+        ++$this->droppedCount;
     }
 
+    /**
+     * @return list<RecordedRequest>
+     */
     public function getRecords(): array
     {
-        return $this->records;
+        if ($this->head === 0) {
+            return array_values($this->records);
+        }
+
+        return [
+            ...array_slice($this->records, $this->head),
+            ...array_slice($this->records, 0, $this->head),
+        ];
     }
 
     public function getTotalRequestCount(): int
@@ -83,6 +98,7 @@ final class InMemoryRequestRecorder implements RequestRecorderInterface, ResetIn
     public function reset(): void
     {
         $this->records = [];
+        $this->head = 0;
         $this->totalRequestCount = 0;
         $this->totalErrorCount = 0;
         $this->totalDurationMs = 0.0;

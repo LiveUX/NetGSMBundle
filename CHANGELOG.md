@@ -5,7 +5,30 @@ All notable changes to `liveux/netgsm-bundle` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-04
+## [0.1.2] - 2026-12-11
+
+### Added
+- **Webhook IP Allowlisting & Payload Size Caps:** Added `liveux_netgsm.webhooks.trusted_ips` (IPv4/IPv6 & CIDR allowlist via `IpUtils::checkIp()`, returning `403 Forbidden`), `liveux_netgsm.webhooks.max_payload_bytes` (default `1048576` / `1 MB`, returning `413 Payload Too Large` without poisoning `Request::getContent()`), and non-breaking `WebhookSecurityConfigProviderInterface`.
+- **`O(1)` Chunked Multipart Upload Streaming:** `MultipartBodyBuilder::buildStreamable()` streams file uploads larger than `1 MB` in `64 KB` chunks with deterministic descriptor cleanup and `(dev, ino)` TOCTOU verification instead of buffering entire media files in RAM.
+- **Profiler Request Summaries:** Added sanitized request summary telemetry display in `netgsm.html.twig`.
+
+### Security
+- **Container, Stack-Trace & Symfony `VarDumper` Secret Isolation:** Removed global `liveux_netgsm.raw_config` container parameter; added `#[SensitiveParameter]` across all credential/token/OTP/PIN/webhook entry points, redacting `__debugInfo()` methods on sensitive config/token/event/DTO classes, and `VarDumperRedactor` object casters so `dump()` and Symfony Profiler panels never leak raw private/readonly properties.
+- **Outbound HTTP Redirect, Duration & Bounded-Stream Hardening:** Enforced `'max_redirects' => 0`, `'max_duration'`, and chunk-bounded response streaming (`1 MB` on Auth, `16 MB` on REST/Legacy APIs) across all 5 HTTP transports to block 302-redirect SSRF, Slowloris hangs, and OOM / gzip-bomb responses.
+- **SSRF, Stream-Wrapper, Header/Path, UTF-7 XXE & CLI Hardening:** Added `UrlValidator` (HTTPS enforcement on non-loopback base URLs, cloud IMDS, NAT64/6to4/IPv4-compatible IPv6 transition prefixes, full RFC 6890 non-global CIDRs, trailing-dot FQDN & non-canonical IPv4 blocking), `UploadFileValidator::validateAndResolve()` (stream wrapper, mixed-slash Windows UNC, NTFS ADS, sensitive server extension denylist, `S_IFREG`, and `(dev, ino)` TOCTOU protection), `HttpTransportHelper::assertSafePath()` (including percent-encoded dot/slash/CTL blocking), non-UTF-8/UTF-7 XML encoding rejection in `LandlineClient`, and ANSI/OSC/tag output sanitization in `CliOptionParser`.
+- **Constant-Length Webhook Verification & Smuggling/NUL Guards:** Upgraded `WebhookHeaderVerifier` to constant-length HMAC comparison (`hash_hmac` + `hash_equals`) with ambient header denylisting and `;`-delimiter HPP protection; added non-seekable stream support, duplicate `Content-Length`/`Content-Type` rejection, `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`, and recursive NUL-byte (`\u0000`) rejection across all 5 webhook channels.
+
+### Performance & Fixed
+- **High-Concurrency Auth & True `O(1)` LRU Pools:** Added non-blocking soft-leeway token refresh (`0 ms` lock-contention bypass while `> 5 s` JWT validity remains), transient Auth outage fallback during leeway, jittered PSR-6 poll-first peer waiting on hard expiry/401, memoized PSR-6 token hydration across `reset()`, and true `O(1)` LRU promotion on both `TokenManager` (`'default'` pinned) and `NetgsmManager` (`(accountName, configHash)` keys).
+- **Hot-Path Throughput & Zero-Telemetry Prod Mode:** Pre-sliced `SecretRedactor::scrubExcerpt()` + possessive unrolled JSON/URL regexes + `createScrubber()` batch closures + unreserved-ASCII fast-path; zero-regex `strspn` phone validation in `PhoneNumberNormalizer`; cached 19-byte webhook `DateTimeImmutable` instances; `O(1)` cursor line generator in `LegacyResponseParser`; progressive array freeing in webhook batch parsers; and complete `null` recorder wiring + lazy console command tag metadata when profiler is disabled.
+- **Edge-Case Fixes:** Mapped SMS delivery webhook status `21` to `FailReason::REPORT_NOT_FORWARDED`; retained in-memory rotated `refresh_token` on PSR-6 cache eviction and immediately expired 401-rejected tokens when refresh fails transiently; caught WhatsApp `success: false` / `error` / `data.error` failure envelopes and double-nested `data.data` responses; parsed IYS `data.erroritem` bulk violations; sorted dynamic Voice scenario `<series>` steps by `order` and validated numeric `bulkId` tokens; fixed Turkish `'I'`/`'ı'`/`'İ'` case-folding in `BalanceEntry::normalizeName()`; guarded `is_finite()` across `PayloadCaster`, `BalanceEntry`, `LandlineClient`, `LiveUXHubDataCollector`, and `CliOptionParser`; prevented `scope === iysScope` from hijacking SMS `apiKey`; mapped unrecognized non-empty `operator`/`failReason` strings to `::UNKNOWN` in `ReportEntry`/`StatEntry`; enforced minute-precision Fax scheduling (`dmYHi`) and per-media-type WhatsApp upload size caps; and fixed `uksort` integer-key `TypeError` on numeric PIN secrets.
+
+## [0.1.1] - 2026-12-10
+
+### Added
+- **Unified LiveUX Web Profiler Hub:** `LiveUXHubDataCollector` and `LiveUXProfilerHubPass` aggregating installed LiveUX bundle panels under a single toolbar and sidebar entry.
+
+## [0.1.0] - 2026-12-04
 
 ### Added
 - **Authorization API v3:** `AuthClient` (`POST /token/refresh`, `POST /token`) with RFC 9457 Problem parsing + cluster-safe `TokenManager` (PSR-6 cache, `symfony/lock` double-checked locking, rotated `refresh_token` retention, single `401` auto-retry, per-scope token isolation).

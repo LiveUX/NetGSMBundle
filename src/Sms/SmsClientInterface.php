@@ -37,6 +37,7 @@ use LiveUX\NetgsmBundle\Sms\Response\SendSmsResponse;
 use LiveUX\NetgsmBundle\Sms\Response\StatsResponse;
 use LiveUX\NetgsmBundle\Sms\Response\TemplateListResponse;
 use LiveUX\NetgsmBundle\Sms\Response\WebhookResponse;
+use SensitiveParameter;
 
 /**
  * Full-featured, strongly typed client for all 21 Netgsm SMS API v3 endpoints bound to a single account profile.
@@ -88,6 +89,7 @@ interface SmsClientInterface
      */
     public function sendOtpText(
         string $recipient,
+        #[SensitiveParameter]
         string $text,
         ?string $sender = null,
         ?bool $enterprise = null,
@@ -174,7 +176,12 @@ interface SmsClientInterface
     /**
      * Registers the account's delivery report webhook callback URL (`POST /webhooks/report`).
      */
-    public function registerReportWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse;
+    public function registerReportWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse;
 
     /**
      * Deletes the account's delivery report webhook registration (`DELETE /webhooks/report`).
@@ -184,7 +191,12 @@ interface SmsClientInterface
     /**
      * Registers the account's inbound SMS webhook callback URL (`POST /webhooks/inbox`).
      */
-    public function registerInboxWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse;
+    public function registerInboxWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse;
 
     /**
      * Deletes the account's inbound SMS webhook registration (`DELETE /webhooks/inbox`).

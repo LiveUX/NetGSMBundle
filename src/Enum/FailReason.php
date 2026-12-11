@@ -76,6 +76,7 @@ enum FailReason: string
             18 => self::MESSAGE_NOT_CREATED,
             19 => self::INVALID_NUMBER_FORMAT,
             20 => self::NTS_NOT_APPROVED,
+            21 => self::REPORT_NOT_FORWARDED,
             22 => self::NO_INTERNATIONAL_PERMISSION,
             default => self::UNKNOWN,
         };

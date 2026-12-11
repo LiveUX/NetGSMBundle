@@ -30,30 +30,30 @@ use Symfony\Contracts\Service\ResetInterface;
 /**
  * Multi-account registry and factory for all Netgsm platform API clients.
  *
- * Clients are tracked per account name alongside a deterministic configuration hash so dynamic
- * updates from an Admin Panel / database {@see AccountConfigProviderInterface} replace stale
- * clients immediately without restarting workers, while capping in-memory entries for SaaS safety.
+ * Clients are tracked in true `O(1)` LRU pools keyed by `(accountName, configHash)` so both
+ * dynamic Admin Panel / database {@see AccountConfigProviderInterface} updates and multi-tenant
+ * ad-hoc `AccountConfig` objects sharing the same profile name hit the pool without thrashing.
  */
 final class NetgsmManager implements NetgsmManagerInterface, ResetInterface
 {
     private const int MAX_CACHED_ACCOUNTS = 64;
 
-    /** @var array<string, array{hash: string, client: SmsClientInterface}> */
+    /** @var array<string, SmsClientInterface> */
     private array $smsClients = [];
 
-    /** @var array<string, array{hash: string, client: IysClientInterface}> */
+    /** @var array<string, IysClientInterface> */
     private array $iysClients = [];
 
-    /** @var array<string, array{hash: string, client: WhatsAppClientInterface}> */
+    /** @var array<string, WhatsAppClientInterface> */
     private array $whatsappClients = [];
 
-    /** @var array<string, array{hash: string, client: VoiceMessageClientInterface}> */
+    /** @var array<string, VoiceMessageClientInterface> */
     private array $voiceClients = [];
 
-    /** @var array<string, array{hash: string, client: FaxClientInterface}> */
+    /** @var array<string, FaxClientInterface> */
     private array $faxClients = [];
 
-    /** @var array<string, array{hash: string, client: LandlineClientInterface}> */
+    /** @var array<string, LandlineClientInterface> */
     private array $landlineClients = [];
 
     public function __construct(
@@ -185,15 +185,13 @@ final class NetgsmManager implements NetgsmManagerInterface, ResetInterface
             $this->tokenManager->invalidate($accountConfig, $accountConfig->iysScope);
         }
 
-        $name = $accountConfig->name;
-        unset(
-            $this->smsClients[$name],
-            $this->iysClients[$name],
-            $this->whatsappClients[$name],
-            $this->voiceClients[$name],
-            $this->faxClients[$name],
-            $this->landlineClients[$name],
-        );
+        $prefix = $accountConfig->name . "\0";
+        $this->evictByPrefix($this->smsClients, $prefix);
+        $this->evictByPrefix($this->iysClients, $prefix);
+        $this->evictByPrefix($this->whatsappClients, $prefix);
+        $this->evictByPrefix($this->voiceClients, $prefix);
+        $this->evictByPrefix($this->faxClients, $prefix);
+        $this->evictByPrefix($this->landlineClients, $prefix);
     }
 
     public function reset(): void
@@ -218,59 +216,43 @@ final class NetgsmManager implements NetgsmManagerInterface, ResetInterface
     /**
      * @template T
      *
-     * @param array<string, array{hash: string, client: T}> $pool
-     * @param callable(AccountConfig): T                    $factory
+     * @param array<string, T>           $pool
+     * @param callable(AccountConfig): T $factory
      *
      * @return T
      */
     private function getOrCreateClient(array &$pool, AccountConfig $account, callable $factory): mixed
     {
-        $name = $account->name;
-        $hash = $this->clientHash($account);
+        $poolKey = $account->name . "\0" . $account->configHash;
+        if (isset($pool[$poolKey])) {
+            $client = $pool[$poolKey];
+            unset($pool[$poolKey]);
+            $pool[$poolKey] = $client;
 
-        if (isset($pool[$name]) && $pool[$name]['hash'] === $hash) {
-            return $pool[$name]['client'];
+            return $client;
         }
 
-        if (!isset($pool[$name]) && count($pool) >= self::MAX_CACHED_ACCOUNTS) {
-            $oldestKey = array_key_first($pool);
-            if ($oldestKey !== null) {
-                unset($pool[$oldestKey]);
-            }
+        if (count($pool) >= self::MAX_CACHED_ACCOUNTS) {
+            unset($pool[array_key_first($pool)]);
         }
 
         $client = $factory($account);
-        $pool[$name] = ['hash' => $hash, 'client' => $client];
+        $pool[$poolKey] = $client;
 
         return $client;
     }
 
-    private function clientHash(AccountConfig $account): string
+    /**
+     * @template T
+     *
+     * @param array<string, T> $pool
+     */
+    private function evictByPrefix(array &$pool, string $prefix): void
     {
-        return hash('sha256', json_encode([
-            $account->getCacheFingerprint(),
-            $account->getCacheFingerprint($account->iysScope),
-            $account->scope,
-            $account->iysScope,
-            $account->defaultSender ?? '',
-            $account->defaultEncoding->value,
-            $account->defaultIysFilter->value,
-            $account->appName ?? '',
-            $account->partnerCode ?? '',
-            $account->enterpriseOtp,
-            $account->timeout,
-            $account->tokenLeeway,
-            $account->authBaseUrl,
-            $account->smsBaseUrl,
-            $account->iysBaseUrl,
-            $account->whatsappBaseUrl,
-            $account->legacyBaseUrl,
-            $account->getEffectiveSmsBaseUrl(),
-            $account->getEffectiveIysBaseUrl(),
-            $account->iysBrandCode ?? 0,
-            $account->getEffectiveWhatsAppBaseUrl(),
-            $account->whatsappFrom ?? '',
-            $account->getEffectiveLegacyBaseUrl(),
-        ], JSON_THROW_ON_ERROR));
+        foreach (array_keys($pool) as $key) {
+            if (str_starts_with($key, $prefix)) {
+                unset($pool[$key]);
+            }
+        }
     }
 }

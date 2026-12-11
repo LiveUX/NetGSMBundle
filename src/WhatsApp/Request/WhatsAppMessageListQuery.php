@@ -6,7 +6,6 @@ namespace LiveUX\NetgsmBundle\WhatsApp\Request;
 
 use DateTimeImmutable;
 use DateTimeInterface;
-use DateTimeZone;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
@@ -73,8 +72,7 @@ final readonly class WhatsAppMessageListQuery
             return [null, null];
         }
 
-        $tz = new DateTimeZone(DateTimeFormatter::TURKEY_TIMEZONE);
-        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $trimmed, $tz);
+        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $trimmed, DateTimeFormatter::turkeyTimeZone());
         $errors = DateTimeImmutable::getLastErrors();
         if (!$parsed instanceof DateTimeImmutable || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) {
             throw new ConfigurationException(sprintf('WhatsAppMessageListQuery %s "%s" must be a valid "Y-m-d H:i:s" date.', $field, $value));
@@ -90,18 +88,18 @@ final readonly class WhatsAppMessageListQuery
     {
         $filters = [
             'number' => $this->number,
-            'page' => max(1, $this->page),
-            'limit' => max(1, $this->limit),
+            'page' => $this->page,
+            'limit' => $this->limit,
         ];
 
         if ($this->startDate !== null) {
             $filters['start_date'] = $this->startDate instanceof DateTimeInterface
-                ? DateTimeFormatter::formatTurkey($this->startDate, 'Y-m-d H:i:s')
+                ? $this->startDate->format('Y-m-d H:i:s')
                 : $this->startDate;
         }
         if ($this->endDate !== null) {
             $filters['end_date'] = $this->endDate instanceof DateTimeInterface
-                ? DateTimeFormatter::formatTurkey($this->endDate, 'Y-m-d H:i:s')
+                ? $this->endDate->format('Y-m-d H:i:s')
                 : $this->endDate;
         }
 

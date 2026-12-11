@@ -101,7 +101,7 @@ final class BlacklistCommand extends Command
                 return Command::SUCCESS;
             }
 
-            $io->listing($displayNumbers);
+            $io->listing(array_map(static fn (string $num): string => CliOptionParser::sanitizeOutput($num, ''), $displayNumbers));
 
             return Command::SUCCESS;
         } catch (NetgsmExceptionInterface $e) {

@@ -9,6 +9,7 @@ use LiveUX\NetgsmBundle\Auth\TokenManagerInterface;
 use LiveUX\NetgsmBundle\Config\AccountConfigProviderInterface;
 use LiveUX\NetgsmBundle\Config\NetgsmConfig;
 use LiveUX\NetgsmBundle\Config\WebhookConfigProviderInterface;
+use LiveUX\NetgsmBundle\Config\WebhookSecurityConfigProviderInterface;
 use LiveUX\NetgsmBundle\Fax\FaxClientInterface;
 use LiveUX\NetgsmBundle\Http\InMemoryRequestRecorder;
 use LiveUX\NetgsmBundle\Http\IysHttpClient;
@@ -50,10 +51,11 @@ return static function (ContainerConfigurator $container): void {
 
     $services->set(NetgsmConfig::class)
         ->factory([NetgsmConfig::class, 'fromArray'])
-        ->args([param('liveux_netgsm.raw_config')]);
+        ->args([[]]);
 
     $services->alias(AccountConfigProviderInterface::class, NetgsmConfig::class);
     $services->alias(WebhookConfigProviderInterface::class, NetgsmConfig::class);
+    $services->alias(WebhookSecurityConfigProviderInterface::class, NetgsmConfig::class);
 
     $services->set(InMemoryRequestRecorder::class)
         ->args([param('liveux_netgsm.profiler_enabled')])

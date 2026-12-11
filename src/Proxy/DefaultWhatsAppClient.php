@@ -20,6 +20,7 @@ use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateCreateResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateListResponse;
 use LiveUX\NetgsmBundle\WhatsApp\WhatsAppClientInterface;
+use SensitiveParameter;
 
 /**
  * Dynamic default-account proxy for {@see WhatsAppClientInterface}.
@@ -53,6 +54,7 @@ final readonly class DefaultWhatsAppClient implements WhatsAppClientInterface
 
     public function sendOtp(
         string $to,
+        #[SensitiveParameter]
         string $code,
         string $template = 'netgsm_verify_code',
         string $language = 'tr',
@@ -81,8 +83,10 @@ final readonly class DefaultWhatsAppClient implements WhatsAppClientInterface
         return $this->manager->whatsapp()->markAsRead($messageId, $from);
     }
 
-    public function setTwoStepVerificationPin(string $pin): WhatsAppActionResponse
-    {
+    public function setTwoStepVerificationPin(
+        #[SensitiveParameter]
+        string $pin,
+    ): WhatsAppActionResponse {
         return $this->manager->whatsapp()->setTwoStepVerificationPin($pin);
     }
 

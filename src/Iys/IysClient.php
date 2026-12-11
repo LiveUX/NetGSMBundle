@@ -16,6 +16,7 @@ use LiveUX\NetgsmBundle\Iys\Request\SearchConsentsRequest;
 use LiveUX\NetgsmBundle\Iys\Response\SaveConsentsResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SaveIysWebhookResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SearchConsentsResponse;
+use SensitiveParameter;
 
 /**
  * Default implementation of {@see IysClientInterface} targeting Netgsm IYS API v1.
@@ -73,6 +74,7 @@ final readonly class IysClient implements IysClientInterface
     }
 
     public function saveWebhook(
+        #[SensitiveParameter]
         SaveIysWebhookRequest|string $request,
         ?int $brandCode = null,
         ?IysPath $path = null,

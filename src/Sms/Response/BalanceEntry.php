@@ -25,7 +25,7 @@ final readonly class BalanceEntry
     public static function fromArray(array $data): self
     {
         $raw = $data['amount'] ?? '';
-        $amountRaw = (is_string($raw) || is_int($raw) || is_float($raw)) ? (string) $raw : '';
+        $amountRaw = (is_string($raw) || is_int($raw) || (is_float($raw) && is_finite($raw))) ? (string) $raw : '';
 
         return new self(
             amountRaw: $amountRaw,
@@ -40,11 +40,11 @@ final readonly class BalanceEntry
     }
 
     /**
-     * Normalizes Turkish uppercase dotted `İ` before lowercasing so `'KREDİ BAKİYE'` matches `'kredi bakiye'`
-     * without leaving behind Unicode combining dot above (`U+0307`).
+     * Normalizes Turkish dotted/dotless `İ`/`I`/`ı` case-folding so `'KREDİ BAKİYE'`, `'KREDI BAKIYE'`,
+     * `'YURTDIŞI SMS'`, and `'Yurtdışı SMS'` compare deterministically without `U+0307` combining-dot artifacts.
      */
     public static function normalizeName(string $name): string
     {
-        return str_replace("\u{0307}", '', mb_strtolower(str_replace('İ', 'i', trim($name)), 'UTF-8'));
+        return str_replace("\u{0307}", '', mb_strtolower(str_replace(['İ', 'I', 'ı'], 'i', trim($name)), 'UTF-8'));
     }
 }

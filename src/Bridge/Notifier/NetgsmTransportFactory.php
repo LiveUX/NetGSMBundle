@@ -10,13 +10,16 @@ use LiveUX\NetgsmBundle\Auth\TokenManagerInterface;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
+use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Http\NetgsmHttpClient;
 use LiveUX\NetgsmBundle\Http\RequestRecorderInterface;
 use LiveUX\NetgsmBundle\NetgsmManagerInterface;
 use LiveUX\NetgsmBundle\Sms\SmsClient;
 use LiveUX\NetgsmBundle\Sms\SmsClientInterface;
+use LiveUX\NetgsmBundle\Util\UrlValidator;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\Notifier\Exception\IncompleteDsnException;
 use Symfony\Component\Notifier\Exception\UnsupportedSchemeException;
@@ -47,8 +50,10 @@ final class NetgsmTransportFactory extends AbstractTransportFactory
         parent::__construct($dispatcher, $client);
     }
 
-    public function create(Dsn $dsn): NetgsmTransport
-    {
+    public function create(
+        #[SensitiveParameter]
+        Dsn $dsn,
+    ): NetgsmTransport {
         if ($dsn->getScheme() !== 'netgsm') {
             throw new UnsupportedSchemeException($dsn, 'netgsm', $this->getSupportedSchemes());
         }
@@ -122,8 +127,11 @@ final class NetgsmTransportFactory extends AbstractTransportFactory
     }
 
     private function buildInlineSmsClient(
+        #[SensitiveParameter]
         Dsn $dsn,
+        #[SensitiveParameter]
         string $user,
+        #[SensitiveParameter]
         ?string $password,
         ?string $accountName,
         ?string $sender,
@@ -137,27 +145,39 @@ final class NetgsmTransportFactory extends AbstractTransportFactory
         $apiKey = $hasPassword ? null : $user;
         $username = $hasPassword ? $user : null;
 
+        $port = $dsn->getPort();
+        if ($port !== null && ($port < 1 || $port > 65535)) {
+            throw new IncompleteDsnException(sprintf('Invalid port "%d" specified in Netgsm DSN (expected 1..65535).', $port));
+        }
+
         $authBaseUrl = null;
         $smsBaseUrl = null;
         if ($customHost !== null) {
-            $authority = $customHost . ($dsn->getPort() !== null ? ':' . $dsn->getPort() : '');
+            if (!UrlValidator::isValidHostSyntax($customHost)) {
+                throw new IncompleteDsnException('Invalid host specified in Netgsm DSN.');
+            }
+            $authority = $customHost . ($port !== null ? ':' . $port : '');
             $authBaseUrl = 'https://' . $authority . '/auth/v3';
             $smsBaseUrl = 'https://' . $authority . '/sms/v3';
         }
 
-        $accountConfig = new AccountConfig(
-            name: $accountName ?? 'notifier_dsn',
-            sandbox: $sandbox,
-            apiKey: $apiKey,
-            username: $username,
-            password: $hasPassword ? $password : null,
-            defaultSender: $sender,
-            defaultEncoding: $encoding ?? SmsEncoding::DEFAULT,
-            defaultIysFilter: $iysFilter ?? IysFilter::NONE,
-            enterpriseOtp: $enterpriseOtp ?? false,
-            authBaseUrl: $authBaseUrl,
-            smsBaseUrl: $smsBaseUrl,
-        );
+        try {
+            $accountConfig = new AccountConfig(
+                name: $accountName ?? 'notifier_dsn',
+                sandbox: $sandbox,
+                apiKey: $apiKey,
+                username: $username,
+                password: $hasPassword ? $password : null,
+                defaultSender: $sender,
+                defaultEncoding: $encoding ?? SmsEncoding::DEFAULT,
+                defaultIysFilter: $iysFilter ?? IysFilter::NONE,
+                enterpriseOtp: $enterpriseOtp ?? false,
+                authBaseUrl: $authBaseUrl,
+                smsBaseUrl: $smsBaseUrl,
+            );
+        } catch (ConfigurationException $e) {
+            throw new IncompleteDsnException($e->getMessage(), null, $e);
+        }
 
         if ($this->manager !== null) {
             return $this->manager->sms($accountConfig);

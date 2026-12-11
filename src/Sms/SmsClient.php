@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Sms;
 
-use Exception;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Enum\BalanceServiceGroup;
 use LiveUX\NetgsmBundle\Enum\BalanceType;
@@ -46,6 +45,7 @@ use LiveUX\NetgsmBundle\Sms\Response\StatsResponse;
 use LiveUX\NetgsmBundle\Sms\Response\TemplateListResponse;
 use LiveUX\NetgsmBundle\Sms\Response\WebhookResponse;
 use LiveUX\NetgsmBundle\Util\PhoneNumberNormalizer;
+use SensitiveParameter;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 /**
@@ -113,10 +113,14 @@ final readonly class SmsClient implements SmsClientInterface
         ?IysFilter $iysFilter = null,
         ?string $referenceId = null,
     ): SendSmsResponse {
-        $items = array_map(
-            static fn (string $recipient): SmsMessageItem => new SmsMessageItem($recipient, $text),
-            array_values($recipients),
-        );
+        $items = [];
+        foreach ($recipients as $recipient) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_string($recipient)) {
+                throw new ConfigurationException('SmsClient::sendBulk() recipients must contain only phone number strings.');
+            }
+            $items[] = new SmsMessageItem($recipient, $text);
+        }
 
         return $this->send(new SendSmsRequest(
             messages: $items,
@@ -147,6 +151,7 @@ final readonly class SmsClient implements SmsClientInterface
 
     public function sendOtpText(
         string $recipient,
+        #[SensitiveParameter]
         string $text,
         ?string $sender = null,
         ?bool $enterprise = null,
@@ -199,7 +204,7 @@ final readonly class SmsClient implements SmsClientInterface
         bool $alphanumericSender = true,
     ): LengthResponse {
         $dto = is_string($request)
-            ? new MeasureLengthRequest($request, $encoding ?? $this->account->defaultEncoding, $alphanumericSender)
+            ? new MeasureLengthRequest($request, $encoding, $alphanumericSender)
             : $request;
 
         $data = $this->httpClient->request($this->account, 'POST', '/length', [], $dto->toArray($this->account));
@@ -207,14 +212,11 @@ final readonly class SmsClient implements SmsClientInterface
         return LengthResponse::fromArray($data);
     }
 
-    /**
-     * @throws Exception
-     */
     public function cancelJob(string $jobId): CancelJobResponse
     {
         $trimmed = trim($jobId);
-        if ($trimmed === '') {
-            throw new ConfigurationException('Netgsm jobId cannot be empty when cancelling a scheduled SMS job.');
+        if ($trimmed === '' || strlen($trimmed) > 128 || preg_match('/[\s\x00-\x1F\x7F]/', $trimmed) === 1) {
+            throw new ConfigurationException('Netgsm jobId must be a non-empty identifier (max 128 chars) without whitespace or control characters.');
         }
 
         $data = $this->httpClient->request($this->account, 'POST', '/cancel', [], ['jobId' => $trimmed]);
@@ -222,9 +224,6 @@ final readonly class SmsClient implements SmsClientInterface
         return CancelJobResponse::fromArray($data);
     }
 
-    /**
-     * @throws Exception
-     */
     public function getReports(?ReportQuery $query = null): ReportResponse
     {
         $params = ($query ?? new ReportQuery())->toQueryArray();
@@ -241,9 +240,6 @@ final readonly class SmsClient implements SmsClientInterface
         return StatsResponse::fromArray($data);
     }
 
-    /**
-     * @throws Exception
-     */
     public function getInbox(?InboxQuery $query = null): InboxResponse
     {
         $params = ($query ?? new InboxQuery())->toQueryArray();
@@ -278,9 +274,6 @@ final readonly class SmsClient implements SmsClientInterface
         return DefaultSenderResponse::fromArray($data);
     }
 
-    /**
-     * @throws Exception
-     */
     public function getTemplates(?TemplateListQuery $query = null): TemplateListResponse
     {
         $params = ($query ?? new TemplateListQuery())->toQueryArray();
@@ -317,11 +310,12 @@ final readonly class SmsClient implements SmsClientInterface
         return BlacklistDeleteResponse::fromArray($data);
     }
 
-    /**
-     * @throws Exception
-     */
-    public function registerReportWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse
-    {
+    public function registerReportWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse {
         $dto = is_string($request) ? new WebhookRegistrationRequest($request, $headers) : $request;
         $data = $this->httpClient->request($this->account, 'POST', '/webhooks/report', [], $dto->toArray());
 
@@ -333,11 +327,12 @@ final readonly class SmsClient implements SmsClientInterface
         $this->httpClient->request($this->account, 'DELETE', '/webhooks/report');
     }
 
-    /**
-     * @throws Exception
-     */
-    public function registerInboxWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse
-    {
+    public function registerInboxWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse {
         $dto = is_string($request) ? new WebhookRegistrationRequest($request, $headers) : $request;
         $data = $this->httpClient->request($this->account, 'POST', '/webhooks/inbox', [], $dto->toArray());
 
@@ -383,18 +378,23 @@ final readonly class SmsClient implements SmsClientInterface
      */
     private function normalizeBlacklistNumbers(array $numbers): array
     {
-        $items = array_values($numbers);
-        if ($items === []) {
+        if ($numbers === []) {
             throw new ConfigurationException('Blacklist operations require at least one phone number.');
         }
-        if (count($items) > 100) {
+        if (count($numbers) > 100) {
             throw new ConfigurationException('Netgsm SMS API v3 accepts at most 100 numbers per blacklist request.');
         }
 
-        return array_map(
-            static fn (string $number): string => PhoneNumberNormalizer::toBlacklistNumber($number),
-            $items,
-        );
+        $normalized = [];
+        foreach ($numbers as $number) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_string($number)) {
+                throw new ConfigurationException('Blacklist phone numbers must be strings.');
+            }
+            $normalized[] = PhoneNumberNormalizer::toBlacklistNumber($number);
+        }
+
+        return $normalized;
     }
 
     /**

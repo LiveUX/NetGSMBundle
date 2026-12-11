@@ -20,8 +20,12 @@ final class PayloadCaster
             return $value;
         }
 
-        if (is_int($value) || is_float($value)) {
+        if (is_int($value)) {
             return (string) $value;
+        }
+
+        if (is_float($value)) {
+            return is_finite($value) ? (string) $value : $default;
         }
 
         if (is_bool($value)) {
@@ -33,16 +37,39 @@ final class PayloadCaster
 
     public static function toNullableString(mixed $value, bool $trim = false): ?string
     {
-        if (!is_string($value) && !is_int($value) && !is_float($value)) {
+        if (is_float($value)) {
+            if (!is_finite($value)) {
+                return null;
+            }
+            $stringValue = (string) $value;
+        } elseif (is_string($value) || is_int($value)) {
+            $stringValue = (string) $value;
+        } else {
             return null;
         }
-
-        $stringValue = (string) $value;
         if ($trim) {
             $stringValue = trim($stringValue);
         }
 
         return $stringValue === '' ? null : $stringValue;
+    }
+
+    /**
+     * Trims a string (or optionally an `int` from unquoted YAML) and returns `null` when empty or non-string.
+     */
+    public static function toTrimmedStringOrNull(mixed $value, bool $allowInt = false): ?string
+    {
+        if ($allowInt && is_int($value)) {
+            return (string) $value;
+        }
+
+        if (!is_string($value)) {
+            return null;
+        }
+
+        $trimmed = trim($value);
+
+        return $trimmed === '' ? null : $trimmed;
     }
 
     public static function toInt(mixed $value, int $default = 0): int
@@ -56,16 +83,27 @@ final class PayloadCaster
             return $value;
         }
 
-        if (is_string($value)) {
-            $trimmed = trim($value);
-            if ($trimmed !== '' && preg_match('/^(-?)(\d+)\z/', $trimmed, $matches) === 1) {
-                $digits = ltrim($matches[2], '0');
-                $canonical = $digits === '' ? '0' : $matches[1] . $digits;
-                $intValue = (int) $canonical;
+        if (!is_string($value)) {
+            return null;
+        }
 
-                if ((string) $intValue === $canonical) {
-                    return $intValue;
-                }
+        $trimmed = trim($value);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        // Fast-path for standard positive integer strings on 64-bit PHP (avoids PCRE allocation in webhook/report loops)
+        if (\PHP_INT_SIZE >= 8 && strlen($trimmed) <= 18 && ctype_digit($trimmed)) {
+            return (int) $trimmed;
+        }
+
+        if (preg_match('/^(-?)(\d+)\z/', $trimmed, $matches) === 1) {
+            $digits = ltrim($matches[2], '0');
+            $canonical = $digits === '' ? '0' : $matches[1] . $digits;
+            $intValue = (int) $canonical;
+
+            if ((string) $intValue === $canonical) {
+                return $intValue;
             }
         }
 
@@ -106,7 +144,7 @@ final class PayloadCaster
 
         $items = [];
         foreach ($value as $item) {
-            if (is_string($item) || is_int($item) || is_float($item)) {
+            if (is_string($item) || is_int($item) || (is_float($item) && is_finite($item))) {
                 $items[] = (string) $item;
             }
         }

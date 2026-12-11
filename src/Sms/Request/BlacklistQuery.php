@@ -62,8 +62,19 @@ final readonly class BlacklistQuery
         $normalized = [];
 
         foreach ($rawItems as $item) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_string($item)) {
+                throw new ConfigurationException('BlacklistQuery number list must contain only strings.');
+            }
             if (is_array($number) && trim($item) === '') {
                 throw new ConfigurationException('BlacklistQuery number list cannot contain empty phone numbers.');
+            }
+            if (!str_contains($item, ',')) {
+                $trimmed = trim($item);
+                if ($trimmed !== '') {
+                    $normalized[] = $normalize ? PhoneNumberNormalizer::toBlacklistNumber($trimmed) : $trimmed;
+                }
+                continue;
             }
             foreach (explode(',', $item) as $part) {
                 $trimmed = trim($part);

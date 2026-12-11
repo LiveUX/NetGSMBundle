@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\NetgsmBundle\Util;
 
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
+use SensitiveParameter;
 
 /**
  * Escapes strings safely for XML 1.0 documents sent to Netgsm legacy APIs (Voice Message, Fax, Landline).
@@ -16,8 +17,14 @@ use LiveUX\NetgsmBundle\Exception\ConfigurationException;
  */
 final class XmlEscaper
 {
-    public static function escape(string $value): string
+    private const string SAFE_XML_ASCII = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz +_-.:/@';
+
+    public static function escape(#[SensitiveParameter] string $value): string
     {
+        if ($value === '' || strspn($value, self::SAFE_XML_ASCII) === strlen($value)) {
+            return $value;
+        }
+
         if (!mb_check_encoding($value, 'UTF-8')) {
             throw new ConfigurationException('XML payload contains invalid UTF-8 byte sequences.');
         }

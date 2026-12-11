@@ -85,6 +85,13 @@ final class Configuration implements ConfigurationInterface
         $children->scalarNode('iys_header')
             ->defaultNull()
             ->info('Expected "query:param=secret-value" (recommended for IYS webhookUrl callbacks) or "Header-Name: secret-value" verified on incoming IYS webhooks.');
+        $trustedIpsNode = $children->arrayNode('trusted_ips')
+            ->info('Optional list of allowed source IPv4/IPv6 addresses or CIDR blocks for incoming Netgsm webhooks.');
+        $trustedIpsNode->scalarPrototype();
+        $children->integerNode('max_payload_bytes')
+            ->defaultValue(1_048_576)
+            ->min(1024)
+            ->info('Maximum accepted HTTP request body size in bytes for incoming Netgsm webhooks (defaults to 1 MB).');
 
         return $node;
     }

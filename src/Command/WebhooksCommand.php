@@ -7,6 +7,7 @@ namespace LiveUX\NetgsmBundle\Command;
 use LiveUX\NetgsmBundle\Config\AccountConfigProviderInterface;
 use LiveUX\NetgsmBundle\Exception\NetgsmExceptionInterface;
 use LiveUX\NetgsmBundle\NetgsmManagerInterface;
+use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -105,7 +106,7 @@ final class WebhooksCommand extends Command
                 'Registered %s webhook for account "%s": %s (registeredAt: %s)',
                 $type,
                 $account->name,
-                $response->url,
+                SecretRedactor::redactUrlQuery($response->url),
                 $response->registeredAt?->format('Y-m-d H:i:s P') ?? 'n/a',
             ));
 

@@ -72,6 +72,10 @@ liveux_netgsm:
         enabled: false
         # Fail-closed by default: rejects requests without a configured secret header/query token unless set to true
         allow_unauthenticated: false
+        # Optional list of allowed source IPv4/IPv6 addresses or CIDR ranges (empty = allow any IP with valid secret)
+        trusted_ips: []
+        # Maximum accepted webhook HTTP request body size in bytes (min 1024, default 1 MB -> 413 Payload Too Large)
+        max_payload_bytes: 1048576
         # Constant-time authentication ("Header-Name: secret-value" or "query:param=secret-value") verified on incoming POSTs
         report_header: '%env(default::NETGSM_WEBHOOK_REPORT_HEADER)%'
         inbox_header: '%env(default::NETGSM_WEBHOOK_INBOX_HEADER)%'

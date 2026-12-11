@@ -11,6 +11,7 @@ use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\PhoneNumberNormalizer;
 
 /**
@@ -66,15 +67,26 @@ final readonly class SendDirectoryRequest
             throw new ConfigurationException('SendDirectoryRequest addressType must be between 0 and 17.');
         }
 
-        $normalizedGroupIds = array_values($groupIds);
+        $normalizedGroupIds = array_is_list($groupIds) ? $groupIds : array_values($groupIds);
         foreach ($normalizedGroupIds as $groupId) {
-            if ($groupId <= 0) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_int($groupId) || $groupId <= 0) {
                 throw new ConfigurationException('SendDirectoryRequest groupIds must contain only positive integers.');
             }
         }
-        $normalizedContacts = array_values($contacts);
+        $normalizedContacts = array_is_list($contacts) ? $contacts : array_values($contacts);
+        foreach ($normalizedContacts as $contact) {
+            /* @phpstan-ignore instanceof.alwaysTrue */
+            if (!$contact instanceof DirectoryContact) {
+                throw new ConfigurationException('SendDirectoryRequest contacts must contain only DirectoryContact instances.');
+            }
+        }
         $normalizedRecipients = [];
-        foreach (array_values($recipients) as $phone) {
+        foreach ($recipients as $phone) {
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_string($phone)) {
+                throw new ConfigurationException('SendDirectoryRequest recipients must contain only phone number strings.');
+            }
             if ($normalizeRecipients) {
                 $normalizedRecipients[] = PhoneNumberNormalizer::toSmsRecipient($phone);
             } else {
@@ -108,8 +120,8 @@ final readonly class SendDirectoryRequest
      */
     public function toArray(AccountConfig $account): array
     {
-        $sender = $this->sender !== null && trim($this->sender) !== '' ? trim($this->sender) : $account->defaultSender;
-        if ($sender === null || trim($sender) === '') {
+        $sender = PayloadCaster::toTrimmedStringOrNull($this->sender) ?? $account->defaultSender;
+        if ($sender === null) {
             throw new ConfigurationException(sprintf('No sender header provided for POST /directory/send and account "%s" has no default_sender configured.', $account->name));
         }
 
@@ -120,7 +132,7 @@ final readonly class SendDirectoryRequest
         }
 
         $payload = [
-            'sender' => trim($sender),
+            'sender' => $sender,
             'text' => $this->text,
             'encoding' => $encoding->value,
             'iysFilter' => ($this->iysFilter ?? $account->defaultIysFilter)->value,
@@ -130,16 +142,22 @@ final readonly class SendDirectoryRequest
             $payload['groupIds'] = $this->groupIds;
         }
         if ($this->contacts !== []) {
-            $payload['contacts'] = array_map(static fn (DirectoryContact $c): array => $c->toArray(), $this->contacts);
+            $serializedContacts = [];
+            foreach ($this->contacts as $contact) {
+                $serializedContacts[] = $contact->toArray();
+            }
+            $payload['contacts'] = $serializedContacts;
         }
         if ($this->recipients !== []) {
             $payload['recipients'] = $this->recipients;
         }
-        if ($this->address1 !== null && trim($this->address1) !== '') {
-            $payload['address1'] = trim($this->address1);
+        $address1 = PayloadCaster::toTrimmedStringOrNull($this->address1);
+        if ($address1 !== null) {
+            $payload['address1'] = $address1;
         }
-        if ($this->address2 !== null && trim($this->address2) !== '') {
-            $payload['address2'] = trim($this->address2);
+        $address2 = PayloadCaster::toTrimmedStringOrNull($this->address2);
+        if ($address2 !== null) {
+            $payload['address2'] = $address2;
         }
         if ($this->addressType !== null) {
             $payload['addressType'] = $this->addressType;

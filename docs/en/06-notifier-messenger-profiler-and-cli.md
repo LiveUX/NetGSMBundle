@@ -94,15 +94,17 @@ $messageBus->dispatch(new SendOtpMessage(
 ));
 ```
 
-## Symfony Web Profiler DataCollector
+## Symfony Web Profiler DataCollector & LiveUX Hub
 
-Enabled automatically when `WebProfilerBundle` is registered in the active kernel and `kernel.debug = true`, and disabled automatically in production (`APP_ENV=prod`). Explicitly setting `liveux_netgsm.profiler.enabled: true` also works with `FrameworkBundle`'s built-in profiler in `WebTestCase`.
+Enabled automatically when `WebProfilerBundle` is registered in the active kernel and `kernel.debug = true`, and disabled automatically with zero recorder instantiation in production (`APP_ENV=prod`). Explicitly setting `liveux_netgsm.profiler.enabled: true` also works with `FrameworkBundle`'s built-in profiler in `WebTestCase`.
+
+When one or more LiveUX bundles are installed, `LiveUXHubDataCollector` (`LiveUXProfilerHubPass`) automatically aggregates every `liveux.profiler_panel`-tagged collector under a single unified **LiveUX** Debug Toolbar entry and Profiler sidebar menu.
 
 Inspects every Netgsm API call across all 7 services inside the Symfony Debug Toolbar & Profiler panel:
 - Live vs. Sandbox badge per account
 - API family (`auth`, `sms`, `iys`, `whatsapp`, `voice`, `fax`, `landline`), HTTP method, endpoint, status code, and latency in ms
 - Returned `jobId`, error `requestId`, and `RateLimit-*` headers
-- Automatic redaction of `Authorization`, `access_token`, `refresh_token`, `password`, webhook headers, and OTP message bodies
+- Automatic redaction of `Authorization`, `access_token`, `refresh_token`, `password`, `pin`, webhook headers/query secrets, SMS OTP bodies, and WhatsApp authentication template parameters (including Symfony `VarDumper` object casters via `VarDumperRedactor`)
 
 ## CLI Console Commands (All 9 Commands)
 

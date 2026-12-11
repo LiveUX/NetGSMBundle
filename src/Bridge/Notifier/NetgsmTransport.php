@@ -69,7 +69,7 @@ final class NetgsmTransport extends AbstractTransport
             'enterprise_otp' => $this->defaultEnterpriseOtp === true ? '1' : null,
         ], static fn (mixed $v): bool => $v !== null && $v !== '');
 
-        $query = $params !== [] ? '?' . http_build_query($params) : '';
+        $query = $params !== [] ? '?' . http_build_query($params, '', '&', \PHP_QUERY_RFC3986) : '';
 
         return sprintf('netgsm://%s%s', $this->getEndpoint(), $query);
     }

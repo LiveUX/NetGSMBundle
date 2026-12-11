@@ -16,6 +16,8 @@ liveux_netgsm:
     webhooks:
         enabled: true
         allow_unauthenticated: false
+        trusted_ips: []             # Opsiyonel IPv4/IPv6 veya CIDR izin listesi (örn. ['185.88.7.0/24']) -> eşleşmezse 403 döner
+        max_payload_bytes: 1048576  # Azami istek gövdesi boyutu (bayt, varsayılan 1 MB) -> aşılırsa 413 döner
         # Tek satır ASCII "Header-Adi: gizliDeger" (veya sadece URL kabul eden callback'ler için "query:param=gizliDeger")
         report_header: '%env(NETGSM_WEBHOOK_REPORT_HEADER)%'     # Örn: "X-Netgsm-Secret: gizliAnahtar123"
         inbox_header: '%env(NETGSM_WEBHOOK_INBOX_HEADER)%'

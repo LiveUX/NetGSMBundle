@@ -29,6 +29,8 @@ use SimpleXMLElement;
  */
 final readonly class LandlineClient implements LandlineClientInterface
 {
+    private const int MAX_XML_BYTES = 5_242_880; // 5 MB
+
     /** @var list<string> */
     private const array XML_ITEM_TAGS = ['entry', 'cdr', 'call', 'row'];
 
@@ -55,8 +57,8 @@ final readonly class LandlineClient implements LandlineClientInterface
         $dateTag = $date !== null ? '<date>' . DateTimeFormatter::formatTurkey($date, 'dmYHi') . '</date>' : '<date></date>';
         $xml = sprintf(
             "<?xml version='1.0' encoding='UTF-8'?><mainbody><header><usercode>%s</usercode><password>%s</password>%s<direction>%d</direction><view>1</view></header></mainbody>",
-            $this->xmlEscape((string) $this->account->username),
-            $this->xmlEscape((string) $this->account->password),
+            XmlEscaper::escape((string) $this->account->username),
+            XmlEscaper::escape((string) $this->account->password),
             $dateTag,
             $direction->value,
         );
@@ -81,8 +83,8 @@ final readonly class LandlineClient implements LandlineClientInterface
 
         $xml = sprintf(
             "<?xml version='1.0' encoding='UTF-8'?><mainbody><header><usercode>%s</usercode><password>%s</password><startdate>%s</startdate><stopdate>%s</stopdate><view>1</view></header></mainbody>",
-            $this->xmlEscape((string) $this->account->username),
-            $this->xmlEscape((string) $this->account->password),
+            XmlEscaper::escape((string) $this->account->username),
+            XmlEscaper::escape((string) $this->account->password),
             DateTimeFormatter::formatTurkey($startAt, 'dmYHi'),
             DateTimeFormatter::formatTurkey($stopAt, 'dmYHi'),
         );
@@ -129,33 +131,38 @@ final readonly class LandlineClient implements LandlineClientInterface
         $main = $this->assertValidXmlEnvelope($xml, 'query call details');
         $entries = [];
 
-        foreach ($this->extractXmlItemNodes($main) as $node) {
+        foreach ($this->iterateXmlItemNodes($main) as $node) {
             $entries[] = new CallDetailEntry(
-                caller: (string) ($node->caller ?? ''),
-                called: (string) ($node->called ?? ''),
-                dateRaw: (string) ($node->date ?? ''),
-                duration: (string) ($node->duration ?? ''),
-                callStatus: (string) ($node->call_status ?? ''),
+                caller: $this->xmlChildString($node, 'caller'),
+                called: $this->xmlChildString($node, 'called'),
+                dateRaw: $this->xmlChildString($node, 'date'),
+                duration: $this->xmlChildString($node, 'duration'),
+                callStatus: $this->xmlChildString($node, 'call_status'),
             );
         }
 
-        $meta = $main->meta ?? null;
+        $meta = $this->findChildCaseInsensitive($main, 'meta');
 
         return new CallDetailResponse(
             entries: $entries,
-            totalRecord: $this->extractXmlMetaInt($meta, 'totalRecord', count($entries)),
-            currentPage: $this->extractXmlMetaInt($meta, 'currentPage', 1),
-            perPage: $this->extractXmlMetaInt($meta, 'perPage', 100),
+            totalRecord: $this->extractXmlMetaInt($meta, 'totalrecord', count($entries)),
+            currentPage: $this->extractXmlMetaInt($meta, 'currentpage', 1),
+            perPage: $this->extractXmlMetaInt($meta, 'perpage', 100),
         );
     }
 
-    private function extractXmlMetaInt(?SimpleXMLElement $meta, string $field, int $default): int
+    private function extractXmlMetaInt(?SimpleXMLElement $meta, string $lowercaseField, int $default): int
     {
-        if ($meta === null || !isset($meta->{$field})) {
+        if ($meta === null) {
             return $default;
         }
 
-        $parsed = PayloadCaster::toNullableInt((string) $meta->{$field});
+        $child = $this->findChildCaseInsensitive($meta, $lowercaseField);
+        if ($child === null) {
+            return $default;
+        }
+
+        $parsed = PayloadCaster::toNullableInt((string) $child);
 
         return $parsed !== null && $parsed >= 0 ? $parsed : $default;
     }
@@ -177,13 +184,13 @@ final readonly class LandlineClient implements LandlineClientInterface
         $main = $this->assertValidXmlEnvelope($xml, 'query voicemail messages');
         $entries = [];
 
-        foreach ($this->extractXmlItemNodes($main) as $node) {
+        foreach ($this->iterateXmlItemNodes($main) as $node) {
             $entries[] = new VoicemailEntry(
-                audioId: (string) ($node->audioid ?? ''),
-                sender: trim((string) ($node->sender ?? ''), '"'),
-                dateRaw: (string) ($node->date ?? ''),
-                durationSeconds: PayloadCaster::toInt((string) ($node->duration ?? '0'), 0),
-                fileUrl: (string) ($node->file ?? ''),
+                audioId: $this->xmlChildString($node, 'audioid'),
+                sender: trim($this->xmlChildString($node, 'sender'), '"'),
+                dateRaw: $this->xmlChildString($node, 'date'),
+                durationSeconds: PayloadCaster::toInt($this->xmlChildString($node, 'duration', '0'), 0),
+                fileUrl: $this->xmlChildString($node, 'file'),
             );
         }
 
@@ -191,18 +198,35 @@ final readonly class LandlineClient implements LandlineClientInterface
     }
 
     /**
-     * @return list<SimpleXMLElement>
+     * @return iterable<SimpleXMLElement>
      */
-    private function extractXmlItemNodes(SimpleXMLElement $main): array
+    private function iterateXmlItemNodes(SimpleXMLElement $main): iterable
     {
-        $nodes = [];
         foreach ($main->children() as $childName => $child) {
             if (in_array(strtolower($childName), self::XML_ITEM_TAGS, true)) {
-                $nodes[] = $child;
+                yield $child;
+            }
+        }
+    }
+
+    private function hasXmlItemNodes(SimpleXMLElement $main): bool
+    {
+        foreach ($main->children() as $childName => $child) {
+            if (in_array(strtolower($childName), self::XML_ITEM_TAGS, true)) {
+                return true;
             }
         }
 
-        return $nodes;
+        return false;
+    }
+
+    private function xmlChildString(SimpleXMLElement $node, string $childName, string $default = ''): string
+    {
+        if (!isset($node->{$childName})) {
+            return $default;
+        }
+
+        return (string) $node->{$childName};
     }
 
     private function assertValidXmlEnvelope(SimpleXMLElement $xml, string $operation): SimpleXMLElement
@@ -218,7 +242,7 @@ final readonly class LandlineClient implements LandlineClientInterface
             || $rootName === 'xml'
             || in_array($rootName, ['code', 'error', 'status'], true)
             || $main !== $xml
-            || $this->extractXmlItemNodes($main) !== []
+            || $this->hasXmlItemNodes($main)
             || $this->findChildCaseInsensitive($main, 'meta') !== null;
 
         if (!$hasExpectedNode) {
@@ -285,7 +309,7 @@ final readonly class LandlineClient implements LandlineClientInterface
     private function decodeJson(string $raw, string $operation): array
     {
         try {
-            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
             throw new TransportException(sprintf('Netgsm Landline API returned invalid JSON during %s.', $operation), 0, $e);
         }
@@ -310,36 +334,64 @@ final readonly class LandlineClient implements LandlineClientInterface
             ?? $errorBlock['code']
             ?? (!is_array($decoded['error'] ?? null) ? ($decoded['error'] ?? null) : null);
 
-        $rawDetail = PayloadCaster::toNullableString($decoded['message'] ?? null, trim: true)
-            ?? PayloadCaster::toNullableString($decoded['description'] ?? null, trim: true)
-            ?? PayloadCaster::toNullableString($errorBlock['message'] ?? null, trim: true)
-            ?? PayloadCaster::toNullableString($mainBlock['message'] ?? null, trim: true);
-        $detail = $rawDetail !== null ? SecretRedactor::scrubExcerpt($rawDetail, $this->account) : null;
-
-        if ($rawCode !== null && $rawCode !== false && (is_string($rawCode) || is_int($rawCode) || is_float($rawCode))) {
-            $codeStr = trim((string) $rawCode);
-            if (!in_array($codeStr, ['', '0', '00', '200', '40'], true)) {
-                $this->throwForLandlineCode($codeStr, $operation);
-                $safeCode = SecretRedactor::scrubExcerpt($codeStr, $this->account);
-
-                throw new ApiException(sprintf('[LANDLINE:%s] Failed to %s%s', $safeCode, $operation, $detail !== null ? ': ' . $detail : '.'), 500, null, $safeCode, $detail ?? $safeCode);
-            }
-        }
+        $detail = $this->extractJsonErrorDetail($decoded, $mainBlock, $errorBlock);
+        $this->assertNoErrorCode($rawCode, $detail, $operation);
 
         $rawError = $decoded['error'] ?? null;
         if ($rawError === true || (is_array($rawError) && $rawError !== [] && $rawCode === null)) {
             throw new ApiException(sprintf('Netgsm Landline API failed to %s%s', $operation, $detail !== null ? ': ' . $detail : '.'), 500, null, null, $detail ?? $operation);
         }
 
-        $rawStatus = $decoded['status'] ?? null;
-        $statusFailed = array_key_exists('status', $decoded) && (
-            !PayloadCaster::toBool($rawStatus, true)
-            || (is_string($rawStatus) && in_array(strtolower(trim($rawStatus)), ['error', 'failed', 'fail'], true))
-        );
-        $successFailed = array_key_exists('success', $decoded) && !PayloadCaster::toBool($decoded['success'], true);
-        if ($statusFailed || $successFailed) {
+        if ($this->hasFailedJsonStatusFlag($decoded)) {
             throw new ApiException(sprintf('Netgsm Landline API failed to %s%s', $operation, $detail !== null ? ': ' . $detail : '.'), 500, null, null, $detail ?? $operation);
         }
+    }
+
+    /**
+     * @param array<string|int, mixed> $decoded
+     * @param array<string|int, mixed> $mainBlock
+     * @param array<string|int, mixed> $errorBlock
+     */
+    private function extractJsonErrorDetail(array $decoded, array $mainBlock, array $errorBlock): ?string
+    {
+        $rawDetail = PayloadCaster::toNullableString($decoded['message'] ?? null, trim: true)
+            ?? PayloadCaster::toNullableString($decoded['description'] ?? null, trim: true)
+            ?? PayloadCaster::toNullableString($errorBlock['message'] ?? null, trim: true)
+            ?? PayloadCaster::toNullableString($mainBlock['message'] ?? null, trim: true);
+
+        return $rawDetail !== null ? SecretRedactor::scrubExcerpt($rawDetail, $this->account) : null;
+    }
+
+    private function assertNoErrorCode(mixed $rawCode, ?string $detail, string $operation): void
+    {
+        if ($rawCode === null || $rawCode === false || (!is_string($rawCode) && !is_int($rawCode) && !(is_float($rawCode) && is_finite($rawCode)))) {
+            return;
+        }
+
+        $codeStr = trim((string) $rawCode);
+        if (in_array($codeStr, ['', '0', '00', '200', '40'], true)) {
+            return;
+        }
+
+        $this->throwForLandlineCode($codeStr, $operation);
+        $safeCode = SecretRedactor::scrubExcerpt($codeStr, $this->account);
+
+        throw new ApiException(sprintf('[LANDLINE:%s] Failed to %s%s', $safeCode, $operation, $detail !== null ? ': ' . $detail : '.'), 500, null, $safeCode, $detail ?? $safeCode);
+    }
+
+    /**
+     * @param array<string|int, mixed> $decoded
+     */
+    private function hasFailedJsonStatusFlag(array $decoded): bool
+    {
+        if (array_key_exists('status', $decoded)) {
+            $rawStatus = $decoded['status'];
+            if (!PayloadCaster::toBool($rawStatus, true) || (is_string($rawStatus) && in_array(strtolower(trim($rawStatus)), ['error', 'failed', 'fail'], true))) {
+                return true;
+            }
+        }
+
+        return array_key_exists('success', $decoded) && !PayloadCaster::toBool($decoded['success'], true);
     }
 
     /**
@@ -422,8 +474,31 @@ final readonly class LandlineClient implements LandlineClientInterface
 
     private function parseXmlSafely(string $raw, string $operation): SimpleXMLElement
     {
-        if (preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $raw) === 1) {
-            if (preg_match('/<!DOCTYPE\s+html\b/i', $raw) === 1) {
+        if (strlen($raw) > self::MAX_XML_BYTES) {
+            throw new TransportException(sprintf('Netgsm Landline API XML response exceeded maximum allowed size (%d bytes) during %s.', self::MAX_XML_BYTES, $operation));
+        }
+
+        // Reject NUL bytes, UTF-16/UTF-32 BOMs, and invalid UTF-8 before regex DOCTYPE/ENTITY inspection to block multi-byte XML bomb bypasses.
+        if (
+            str_contains($raw, "\0")
+            || str_starts_with($raw, "\xFE\xFF")
+            || str_starts_with($raw, "\xFF\xFE")
+            || !mb_check_encoding($raw, 'UTF-8')
+        ) {
+            throw new TransportException(sprintf('Netgsm Landline API XML response must be valid UTF-8 without NUL bytes during %s.', $operation));
+        }
+
+        // Reject non-UTF-8 XML encoding declarations (e.g. UTF-7 "+ADw-!DOCTYPE..." entity bomb bypasses).
+        if (
+            str_contains($raw, '<?')
+            && preg_match('/<\?xml\b[^>]*\bencoding\s*=\s*(["\'])([^"\']*)\1/i', $raw, $encMatch) === 1
+            && strtoupper(trim($encMatch[2])) !== 'UTF-8'
+        ) {
+            throw new TransportException(sprintf('Netgsm Landline API XML response declared unsupported encoding "%s" during %s.', SecretRedactor::sanitizeLogScalar($encMatch[2]) ?? '', $operation));
+        }
+
+        if (str_contains($raw, '<!') && preg_match('/<!\s*(?:DOCTYPE|ENTITY)\b/i', $raw) === 1) {
+            if (preg_match('/<!\s*DOCTYPE\s+html\b/i', $raw) === 1) {
                 $safeRaw = SecretRedactor::scrubExcerpt($raw, $this->account);
 
                 throw new ApiException(sprintf('Unexpected HTML response from Netgsm Landline API during %s: "%s".', $operation, $safeRaw), 500, null, null, $safeRaw);
@@ -434,9 +509,12 @@ final readonly class LandlineClient implements LandlineClientInterface
 
         $previous = libxml_use_internal_errors(true);
         try {
-            $element = simplexml_load_string($raw, SimpleXMLElement::class, \LIBXML_NONET);
+            $element = simplexml_load_string($raw, SimpleXMLElement::class, \LIBXML_NONET | \LIBXML_NOCDATA);
             if (!$element instanceof SimpleXMLElement) {
                 throw new TransportException(sprintf('Netgsm Landline API returned invalid XML during %s.', $operation));
+            }
+            if (\function_exists('dom_import_simplexml') && dom_import_simplexml($element)->ownerDocument?->doctype !== null) {
+                throw new TransportException(sprintf('Netgsm Landline API XML response rejected due to DOM DOCTYPE node during %s.', $operation));
             }
 
             return $element;
@@ -475,10 +553,5 @@ final readonly class LandlineClient implements LandlineClientInterface
         }
 
         throw new ApiException($message, 500, null, $raw, $map[$raw]);
-    }
-
-    private function xmlEscape(string $value): string
-    {
-        return XmlEscaper::escape($value);
     }
 }

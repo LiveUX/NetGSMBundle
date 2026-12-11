@@ -21,6 +21,7 @@ use LiveUX\NetgsmBundle\Fax\Response\FaxUploadResponse;
 use LiveUX\NetgsmBundle\Fax\Response\IncomingFaxEntry;
 use LiveUX\NetgsmBundle\Http\LegacyHttpClientInterface;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
+use LiveUX\NetgsmBundle\Util\LegacyResponseParser;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use LiveUX\NetgsmBundle\Util\UploadFileValidator;
@@ -52,19 +53,18 @@ final readonly class FaxClient implements FaxClientInterface
 
     public function uploadFile(string $filePath, ?string $refId = null, ?string $filename = null): FaxUploadResponse
     {
-        $trimmedPath = UploadFileValidator::validate(
+        $resolvedRefId = $refId !== null && trim($refId) !== '' ? trim($refId) : (string) random_int(100000000, 999999999);
+        if (preg_match(SendFaxRequest::REF_ID_PATTERN, $resolvedRefId) !== 1) {
+            throw new ConfigurationException('FaxClient::uploadFile() refId must match /^[A-Za-z0-9._-]{1,64}$/.');
+        }
+
+        $fileSpec = UploadFileValidator::validateAndResolve(
             filePath: $filePath,
             filename: $filename,
             allowedExtensions: self::ALLOWED_EXTENSIONS,
             maxBytes: 8_388_608,
             context: 'FaxClient::uploadFile()',
         );
-
-        $resolvedRefId = $refId !== null && trim($refId) !== '' ? trim($refId) : (string) random_int(100000000, 999999999);
-        $fileSpec = ['path' => $trimmedPath];
-        if ($filename !== null && trim($filename) !== '') {
-            $fileSpec['filename'] = trim($filename);
-        }
 
         $raw = trim($this->httpClient->postMultipart(
             $this->account,
@@ -108,7 +108,7 @@ final readonly class FaxClient implements FaxClientInterface
         $raw = trim($this->httpClient->postMultipart($this->account, 'fax', '/fax/send', $fields));
         $this->throwForFaxErrorCode($raw, 'send fax');
 
-        if (!$this->isValidLegacyNumericId($raw)) {
+        if (!LegacyResponseParser::isValidNumericId($raw)) {
             $safeRaw = SecretRedactor::scrubExcerpt($raw, $this->account);
 
             throw new ApiException(sprintf('Unexpected Netgsm Fax send response (expected numeric jobId): "%s".', $safeRaw), 500, null, $safeRaw, $safeRaw);
@@ -153,7 +153,7 @@ final readonly class FaxClient implements FaxClientInterface
         $this->throwForFaxQueryErrorCode($raw, 'list incoming faxes');
 
         $entries = [];
-        foreach ($this->splitLines($raw) as $line) {
+        foreach (LegacyResponseParser::iterateLines($raw) as $line) {
             $cols = array_map('trim', explode('|', $line));
             if (count($cols) < 4) {
                 continue;
@@ -211,11 +211,12 @@ final readonly class FaxClient implements FaxClientInterface
         $this->throwForFaxQueryErrorCode($raw, 'query fax reports');
 
         $singleBulkId = count($query->bulkIds) === 1 ? $query->bulkIds[0] : null;
+        $requestedBulkIdSet = array_fill_keys($query->bulkIds, true);
         $entries = [];
         $hasNotFoundMarker = false;
-        foreach ($this->splitLines($raw) as $line) {
-            $parts = preg_split('/\s+/', trim($line)) ?: [];
-            if ($this->isPerJobNotFoundRow($parts, $query->bulkIds)) {
+        foreach (LegacyResponseParser::iterateLines($raw) as $line) {
+            $parts = LegacyResponseParser::splitWhitespaceTokens($line);
+            if ($this->isPerJobNotFoundRow($parts, $requestedBulkIdSet)) {
                 $hasNotFoundMarker = true;
                 continue;
             }
@@ -241,16 +242,16 @@ final readonly class FaxClient implements FaxClientInterface
     /**
      * Recognizes per-job `"<bulkId> 60"` not-found report markers emitted by Netgsm when specific bulkIds have no records.
      *
-     * @param list<string> $parts
-     * @param list<string> $requestedBulkIds
+     * @param list<string>        $parts
+     * @param array<string, true> $requestedBulkIdSet
      */
-    private function isPerJobNotFoundRow(array $parts, array $requestedBulkIds): bool
+    private function isPerJobNotFoundRow(array $parts, array $requestedBulkIdSet): bool
     {
         if (count($parts) !== 2 || $parts[1] !== '60' || !ctype_digit($parts[0])) {
             return false;
         }
 
-        return $requestedBulkIds === [] || in_array($parts[0], $requestedBulkIds, true);
+        return $requestedBulkIdSet === [] || isset($requestedBulkIdSet[$parts[0]]);
     }
 
     /**
@@ -263,11 +264,11 @@ final readonly class FaxClient implements FaxClientInterface
     {
         $count = count($parts);
 
-        if ($count === 2 && $singleBulkId !== null && $parts[0] !== $singleBulkId && $this->isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
+        if ($count === 2 && $singleBulkId !== null && $parts[0] !== $singleBulkId && LegacyResponseParser::isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
             return $this->buildReportEntry($singleBulkId, $parts[0], $parts[1], '');
         }
 
-        if ($count === 3 && $singleBulkId !== null && $parts[0] !== $singleBulkId && $this->isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
+        if ($count === 3 && $singleBulkId !== null && $parts[0] !== $singleBulkId && LegacyResponseParser::isPhoneLikeToken($parts[0]) && ctype_digit($parts[1]) && strlen($parts[1]) <= 3) {
             return $this->buildReportEntry($singleBulkId, $parts[0], $parts[1], $parts[2]);
         }
 
@@ -292,27 +293,6 @@ final readonly class FaxClient implements FaxClientInterface
             rawStatus: $rawStatus,
             duration: $duration,
         );
-    }
-
-    private function isValidLegacyNumericId(string $raw): bool
-    {
-        if (!ctype_digit($raw)) {
-            return false;
-        }
-
-        $stripped = ltrim($raw, '0');
-        if ($stripped === '') {
-            return false;
-        }
-
-        return strlen($stripped) > 3 || (int) $stripped > 101;
-    }
-
-    private function isPhoneLikeToken(string $token): bool
-    {
-        $digits = ltrim($token, '+');
-
-        return $digits !== '' && ctype_digit($digits) && strlen($digits) >= 7;
     }
 
     private function throwForFaxQueryErrorCode(string $raw, string $operation): void
@@ -379,16 +359,5 @@ final readonly class FaxClient implements FaxClientInterface
         }
 
         throw new ValidationException($message, 400, null, $raw, $map[$raw]);
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function splitLines(string $raw): array
-    {
-        $normalized = preg_replace('/<br\s*\/?>/i', "\n", $raw) ?? $raw;
-        $lines = preg_split('/\r?\n/', $normalized) ?: [];
-
-        return array_values(array_filter(array_map('trim', $lines), static fn (string $l): bool => $l !== ''));
     }
 }

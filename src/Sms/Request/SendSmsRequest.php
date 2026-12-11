@@ -11,13 +11,15 @@ use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 
 /**
  * Request payload for `POST /send` (single or bulk SMS up to 1,000,000 messages per job).
  */
 final readonly class SendSmsRequest
 {
-    private const int MAX_MESSAGES = 1000000;
+    public const int MAX_REFERENCE_ID_LENGTH = 50;
+    private const int MAX_MESSAGES = 1_000_000;
 
     /** @var list<SmsMessageItem> */
     public array $messages;
@@ -48,20 +50,22 @@ final readonly class SendSmsRequest
         public ?string $referenceId = null,
         public ?string $appName = null,
     ) {
-        $normalizedMessages = array_values($messages);
-        if ($normalizedMessages === []) {
+        if ($messages === []) {
             throw new ConfigurationException('SendSmsRequest requires at least one SmsMessageItem.');
         }
-        if (count($normalizedMessages) > self::MAX_MESSAGES) {
+        if (count($messages) > self::MAX_MESSAGES) {
             throw new ConfigurationException(sprintf('SendSmsRequest accepts at most %d messages per job.', self::MAX_MESSAGES));
         }
 
+        $normalizedMessages = array_is_list($messages) ? $messages : array_values($messages);
         foreach ($normalizedMessages as $item) {
             /* @phpstan-ignore instanceof.alwaysTrue */
             if (!$item instanceof SmsMessageItem) {
                 throw new ConfigurationException('SendSmsRequest messages must contain only SmsMessageItem instances.');
             }
         }
+
+        self::assertOptionalFieldLimits($partnerCode, $referenceId, $appName, 'SendSmsRequest');
 
         $this->messages = $normalizedMessages;
         $this->startAt = $startAt !== null ? DateTimeImmutable::createFromInterface($startAt) : null;
@@ -81,14 +85,19 @@ final readonly class SendSmsRequest
      */
     public function toArray(AccountConfig $account): array
     {
-        $sender = $this->sender !== null && trim($this->sender) !== '' ? trim($this->sender) : $account->defaultSender;
-        if ($sender === null || trim($sender) === '') {
+        $sender = PayloadCaster::toTrimmedStringOrNull($this->sender) ?? $account->defaultSender;
+        if ($sender === null) {
             throw new ConfigurationException(sprintf('No sender header provided for POST /send and account "%s" has no default_sender configured.', $account->name));
         }
 
+        $serializedMessages = [];
+        foreach ($this->messages as $item) {
+            $serializedMessages[] = $item->toArray();
+        }
+
         $payload = [
-            'sender' => trim($sender),
-            'messages' => array_map(static fn (SmsMessageItem $item): array => $item->toArray(), $this->messages),
+            'sender' => $sender,
+            'messages' => $serializedMessages,
             'encoding' => ($this->encoding ?? $account->defaultEncoding)->value,
             'iysFilter' => ($this->iysFilter ?? $account->defaultIysFilter)->value,
         ];
@@ -100,20 +109,46 @@ final readonly class SendSmsRequest
             $payload['stopAt'] = DateTimeFormatter::formatIso8601($this->stopAt);
         }
 
-        $partnerCode = $this->partnerCode !== null && trim($this->partnerCode) !== '' ? trim($this->partnerCode) : $account->partnerCode;
-        if ($partnerCode !== null && trim($partnerCode) !== '') {
-            $payload['partnerCode'] = trim($partnerCode);
+        $partnerCode = PayloadCaster::toTrimmedStringOrNull($this->partnerCode) ?? $account->partnerCode;
+        if ($partnerCode !== null) {
+            $payload['partnerCode'] = $partnerCode;
         }
 
-        if ($this->referenceId !== null && trim($this->referenceId) !== '') {
-            $payload['referenceId'] = trim($this->referenceId);
+        $referenceId = PayloadCaster::toTrimmedStringOrNull($this->referenceId);
+        if ($referenceId !== null) {
+            $payload['referenceId'] = $referenceId;
         }
 
-        $appName = $this->appName !== null && trim($this->appName) !== '' ? trim($this->appName) : $account->appName;
-        if ($appName !== null && trim($appName) !== '') {
-            $payload['appName'] = trim($appName);
+        $appName = PayloadCaster::toTrimmedStringOrNull($this->appName) ?? $account->appName;
+        if ($appName !== null) {
+            $payload['appName'] = $appName;
         }
 
         return $payload;
+    }
+
+    /**
+     * @internal
+     */
+    public static function assertOptionalFieldLimits(
+        ?string $partnerCode,
+        ?string $referenceId,
+        ?string $appName,
+        string $className,
+    ): void {
+        $trimmedPartner = PayloadCaster::toTrimmedStringOrNull($partnerCode);
+        if ($trimmedPartner !== null && mb_strlen($trimmedPartner, 'UTF-8') > AccountConfig::MAX_PARTNER_CODE_LENGTH) {
+            throw new ConfigurationException(sprintf('%s partnerCode cannot exceed %d characters.', $className, AccountConfig::MAX_PARTNER_CODE_LENGTH));
+        }
+
+        $trimmedRef = PayloadCaster::toTrimmedStringOrNull($referenceId);
+        if ($trimmedRef !== null && mb_strlen($trimmedRef, 'UTF-8') > self::MAX_REFERENCE_ID_LENGTH) {
+            throw new ConfigurationException(sprintf('%s referenceId cannot exceed %d characters.', $className, self::MAX_REFERENCE_ID_LENGTH));
+        }
+
+        $trimmedApp = PayloadCaster::toTrimmedStringOrNull($appName);
+        if ($trimmedApp !== null && mb_strlen($trimmedApp, 'UTF-8') > AccountConfig::MAX_APP_NAME_LENGTH) {
+            throw new ConfigurationException(sprintf('%s appName cannot exceed %d characters.', $className, AccountConfig::MAX_APP_NAME_LENGTH));
+        }
     }
 }

@@ -14,6 +14,7 @@ use LiveUX\NetgsmBundle\Iys\Request\SearchConsentsRequest;
 use LiveUX\NetgsmBundle\Iys\Response\SaveConsentsResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SaveIysWebhookResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SearchConsentsResponse;
+use SensitiveParameter;
 
 /**
  * Strongly typed client for Netgsm IYS (İleti Yönetim Sistemi) REST API v1 (`/iys/v1`).
@@ -51,6 +52,7 @@ interface IysClientInterface
      * Registers or updates the IYS callback webhook URL for a brand (`POST /webhooks`).
      */
     public function saveWebhook(
+        #[SensitiveParameter]
         SaveIysWebhookRequest|string $request,
         ?int $brandCode = null,
         ?IysPath $path = null,

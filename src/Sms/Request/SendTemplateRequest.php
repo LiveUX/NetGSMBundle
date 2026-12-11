@@ -11,6 +11,7 @@ use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 
 /**
  * Request payload for `POST /send/template` (up to 20 template message entries per call).
@@ -40,20 +41,22 @@ final readonly class SendTemplateRequest
         public ?string $referenceId = null,
         public ?string $appName = null,
     ) {
-        $normalizedTemplates = array_values($templates);
-        if ($normalizedTemplates === []) {
+        if ($templates === []) {
             throw new ConfigurationException('SendTemplateRequest requires at least one TemplateMessageItem.');
         }
-        if (count($normalizedTemplates) > self::MAX_TEMPLATES) {
+        if (count($templates) > self::MAX_TEMPLATES) {
             throw new ConfigurationException(sprintf('SendTemplateRequest accepts at most %d templates per call.', self::MAX_TEMPLATES));
         }
 
+        $normalizedTemplates = array_is_list($templates) ? $templates : array_values($templates);
         foreach ($normalizedTemplates as $item) {
             /* @phpstan-ignore instanceof.alwaysTrue */
             if (!$item instanceof TemplateMessageItem) {
                 throw new ConfigurationException('SendTemplateRequest templates must contain only TemplateMessageItem instances.');
             }
         }
+
+        SendSmsRequest::assertOptionalFieldLimits($partnerCode, $referenceId, $appName, 'SendTemplateRequest');
 
         $this->templates = $normalizedTemplates;
         $this->startAt = $startAt !== null ? DateTimeImmutable::createFromInterface($startAt) : null;
@@ -71,14 +74,19 @@ final readonly class SendTemplateRequest
      */
     public function toArray(AccountConfig $account): array
     {
-        $sender = $this->sender !== null && trim($this->sender) !== '' ? trim($this->sender) : $account->defaultSender;
-        if ($sender === null || trim($sender) === '') {
+        $sender = PayloadCaster::toTrimmedStringOrNull($this->sender) ?? $account->defaultSender;
+        if ($sender === null) {
             throw new ConfigurationException(sprintf('No sender header provided for POST /send/template and account "%s" has no default_sender configured.', $account->name));
         }
 
+        $serializedTemplates = [];
+        foreach ($this->templates as $item) {
+            $serializedTemplates[] = $item->toArray();
+        }
+
         $payload = [
-            'sender' => trim($sender),
-            'templates' => array_map(static fn (TemplateMessageItem $item): array => $item->toArray(), $this->templates),
+            'sender' => $sender,
+            'templates' => $serializedTemplates,
             'encoding' => ($this->encoding ?? $account->defaultEncoding)->value,
             'iysFilter' => ($this->iysFilter ?? $account->defaultIysFilter)->value,
         ];
@@ -90,18 +98,19 @@ final readonly class SendTemplateRequest
             $payload['stopAt'] = DateTimeFormatter::formatIso8601($this->stopAt);
         }
 
-        $partnerCode = $this->partnerCode !== null && trim($this->partnerCode) !== '' ? trim($this->partnerCode) : $account->partnerCode;
-        if ($partnerCode !== null && trim($partnerCode) !== '') {
-            $payload['partnerCode'] = trim($partnerCode);
+        $partnerCode = PayloadCaster::toTrimmedStringOrNull($this->partnerCode) ?? $account->partnerCode;
+        if ($partnerCode !== null) {
+            $payload['partnerCode'] = $partnerCode;
         }
 
-        if ($this->referenceId !== null && trim($this->referenceId) !== '') {
-            $payload['referenceId'] = trim($this->referenceId);
+        $referenceId = PayloadCaster::toTrimmedStringOrNull($this->referenceId);
+        if ($referenceId !== null) {
+            $payload['referenceId'] = $referenceId;
         }
 
-        $appName = $this->appName !== null && trim($this->appName) !== '' ? trim($this->appName) : $account->appName;
-        if ($appName !== null && trim($appName) !== '') {
-            $payload['appName'] = trim($appName);
+        $appName = PayloadCaster::toTrimmedStringOrNull($this->appName) ?? $account->appName;
+        if ($appName !== null) {
+            $payload['appName'] = $appName;
         }
 
         return $payload;

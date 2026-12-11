@@ -9,6 +9,7 @@ use LiveUX\NetgsmBundle\Exception\ApiException;
 use LiveUX\NetgsmBundle\Exception\AuthenticationException;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Exception\TransportException;
+use SensitiveParameter;
 
 /**
  * Authenticated JSON HTTP client for Netgsm IYS API v1 (`/iys/v1`).
@@ -26,7 +27,7 @@ interface IysHttpClientInterface
      *
      * @return array<string, mixed> Decoded IYS envelope (`success`, `errorCode`, `message`, `data`)
      *
-     * @throws ConfigurationException  when account authentication or sandbox configuration is invalid for IYS
+     * @throws ConfigurationException  when account authentication, path, or sandbox configuration is invalid for IYS
      * @throws AuthenticationException on HTTP 401 authentication/token errors
      * @throws ApiException            on HTTP 4xx/5xx or `success === false` envelope responses
      * @throws TransportException      on network, timeout, or JSON decoding errors
@@ -35,7 +36,9 @@ interface IysHttpClientInterface
         AccountConfig $account,
         string $method,
         string $path,
+        #[SensitiveParameter]
         array $query = [],
+        #[SensitiveParameter]
         ?array $body = null,
         ?string $requestId = null,
     ): array;

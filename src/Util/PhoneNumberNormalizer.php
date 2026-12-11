@@ -14,6 +14,7 @@ use LiveUX\NetgsmBundle\Exception\InvalidPhoneNumberException;
  *   (`+<country><number>`, 9-15 digits, or `-<country><number>`, 9-17 digits).
  * - OTP SMS: Strictly Turkish mobile E.164 (`+905XXXXXXXXX`); landlines and international
  *   numbers are rejected by Netgsm's OTP gateway.
+ * - Blacklist: Strictly domestic Turkish E.164 (`+90XXXXXXXXXX`).
  */
 final class PhoneNumberNormalizer
 {
@@ -32,16 +33,11 @@ final class PhoneNumberNormalizer
      */
     public const string BLACKLIST_RECIPIENT_PATTERN = '/^\+90\d{10}\z/';
 
+    private const string ALLOWED_FORMATTING_CHARS = '0123456789 ()./-';
+    private const int MAX_INPUT_BYTES = 64;
+
     /**
      * Normalizes common local or international phone notations into a valid Netgsm SMS v3 recipient.
-     *
-     * Examples:
-     * - `0532 123 45 67` -> `+905321234567`
-     * - `5321234567`     -> `+905321234567`
-     * - `905321234567`   -> `+905321234567`
-     * - `00905321234567` -> `+905321234567`
-     * - `+49 151 2345678` -> `+491512345678`
-     * - `-491512345678`  -> `-491512345678`
      *
      * @throws InvalidPhoneNumberException when the input cannot be converted to a valid Netgsm recipient
      */
@@ -52,29 +48,32 @@ final class PhoneNumberNormalizer
             throw new InvalidPhoneNumberException('Phone number cannot be empty.');
         }
 
-        // Preserve Netgsm's legacy international leading-dash format if explicitly provided.
-        if (str_starts_with($trimmed, '-')) {
-            $rest = substr($trimmed, 1);
-            if (preg_match('/^\d[\d\s().\/-]*\z/', $rest) !== 1) {
-                throw new InvalidPhoneNumberException(sprintf('Invalid international Netgsm phone number "%s".', $phone));
-            }
-
-            $digits = preg_replace('/\D+/', '', $rest) ?? '';
-            $candidate = '-' . $digits;
-            if (self::isValidSmsRecipient($candidate)) {
-                return $candidate;
-            }
-
-            throw new InvalidPhoneNumberException(sprintf('Invalid international Netgsm phone number "%s".', $phone));
+        if (strlen($trimmed) > self::MAX_INPUT_BYTES) {
+            throw new InvalidPhoneNumberException(sprintf('Phone number "%s" exceeds maximum length.', self::safeExcerpt($phone)));
         }
 
-        if (preg_match('/^[+]?[\d\s().\/-]+\z/', $trimmed) !== 1) {
-            throw new InvalidPhoneNumberException(sprintf('Phone number "%s" contains invalid characters.', $phone));
+        $fastTurkish = self::tryFastDomesticE164($trimmed);
+        if ($fastTurkish !== null) {
+            return $fastTurkish;
+        }
+
+        // Preserve Netgsm's legacy international leading-dash format if explicitly provided.
+        if ($trimmed[0] === '-') {
+            return self::normalizeLegacyDashInternational($trimmed, $phone);
+        }
+
+        $fastInternational = self::tryFastInternationalE164($trimmed);
+        if ($fastInternational !== null) {
+            return $fastInternational;
+        }
+
+        if (!self::hasOnlyAllowedCharacters($trimmed)) {
+            throw new InvalidPhoneNumberException(sprintf('Phone number "%s" contains invalid characters.', self::safeExcerpt($phone)));
         }
 
         $candidate = self::normalizeToE164($trimmed);
         if (!self::isValidSmsRecipient($candidate)) {
-            throw new InvalidPhoneNumberException(sprintf('Phone number "%s" could not be normalized to a valid Netgsm SMS v3 recipient (expected +90XXXXXXXXXX or E.164 international format).', $phone));
+            throw new InvalidPhoneNumberException(sprintf('Phone number "%s" could not be normalized to a valid Netgsm SMS v3 recipient (expected +90XXXXXXXXXX or E.164 international format).', self::safeExcerpt($phone)));
         }
 
         return $candidate;
@@ -92,32 +91,29 @@ final class PhoneNumberNormalizer
             throw new InvalidPhoneNumberException('OTP recipient phone number cannot be empty.');
         }
 
-        if (str_starts_with($trimmed, '-') || preg_match('/^[+]?[\d\s().\/-]+\z/', $trimmed) !== 1) {
-            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', $phone));
+        if (strlen($trimmed) > self::MAX_INPUT_BYTES) {
+            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', self::safeExcerpt($phone)));
+        }
+
+        $fastTurkish = self::tryFastDomesticE164($trimmed);
+        if ($fastTurkish !== null) {
+            if ($fastTurkish[3] === '5') {
+                return $fastTurkish;
+            }
+
+            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', self::safeExcerpt($phone)));
+        }
+
+        if ($trimmed[0] === '-' || !self::hasOnlyAllowedCharacters($trimmed)) {
+            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', self::safeExcerpt($phone)));
         }
 
         $candidate = self::normalizeToE164($trimmed);
         if (!self::isValidOtpRecipient($candidate)) {
-            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', $phone));
+            throw new InvalidPhoneNumberException(sprintf('OTP recipient "%s" must be a valid Turkish mobile number in E.164 format (+905XXXXXXXXX).', self::safeExcerpt($phone)));
         }
 
         return $candidate;
-    }
-
-    /**
-     * Checks whether a string already satisfies Netgsm SMS v3 recipient formatting without transformation.
-     */
-    public static function isValidSmsRecipient(string $phone): bool
-    {
-        return preg_match(self::SMS_RECIPIENT_PATTERN, $phone) === 1;
-    }
-
-    /**
-     * Checks whether a string satisfies Netgsm OTP v3 strict Turkish mobile E.164 formatting.
-     */
-    public static function isValidOtpRecipient(string $phone): bool
-    {
-        return preg_match(self::OTP_RECIPIENT_PATTERN, $phone) === 1;
     }
 
     /**
@@ -132,16 +128,62 @@ final class PhoneNumberNormalizer
             throw new InvalidPhoneNumberException('Blacklist phone number cannot be empty.');
         }
 
-        if (str_starts_with($trimmed, '-') || preg_match('/^[+]?[\d\s().\/-]+\z/', $trimmed) !== 1) {
-            throw new InvalidPhoneNumberException(sprintf('Blacklist phone number "%s" must be a domestic Turkish number in +90XXXXXXXXXX format.', $phone));
+        if (strlen($trimmed) > self::MAX_INPUT_BYTES) {
+            throw new InvalidPhoneNumberException(sprintf('Blacklist phone number "%s" must be a domestic Turkish number in +90XXXXXXXXXX format.', self::safeExcerpt($phone)));
+        }
+
+        $fastTurkish = self::tryFastDomesticE164($trimmed);
+        if ($fastTurkish !== null) {
+            return $fastTurkish;
+        }
+
+        if ($trimmed[0] === '-' || !self::hasOnlyAllowedCharacters($trimmed)) {
+            throw new InvalidPhoneNumberException(sprintf('Blacklist phone number "%s" must be a domestic Turkish number in +90XXXXXXXXXX format.', self::safeExcerpt($phone)));
         }
 
         $candidate = self::normalizeToE164($trimmed);
         if (!self::isValidBlacklistNumber($candidate)) {
-            throw new InvalidPhoneNumberException(sprintf('Blacklist phone number "%s" must be a domestic Turkish number in +90XXXXXXXXXX format (international numbers are not accepted by Netgsm /blacklist).', $phone));
+            throw new InvalidPhoneNumberException(sprintf('Blacklist phone number "%s" must be a domestic Turkish number in +90XXXXXXXXXX format (international numbers are not accepted by Netgsm /blacklist).', self::safeExcerpt($phone)));
         }
 
         return $candidate;
+    }
+
+    /**
+     * Checks whether a string already satisfies Netgsm SMS v3 recipient formatting without transformation.
+     */
+    public static function isValidSmsRecipient(string $phone): bool
+    {
+        if (self::isValidBlacklistNumber($phone)) {
+            return true;
+        }
+
+        $len = strlen($phone);
+        if ($len === 12 && str_starts_with($phone, '90') && strspn($phone, '0123456789', 2) === 10) {
+            return true;
+        }
+
+        if ($len >= 10 && $len <= 18 && $phone[0] === '-' && strspn($phone, '0123456789', 1) === $len - 1) {
+            return true;
+        }
+
+        return $len >= 10
+            && $len <= 16
+            && $phone[0] === '+'
+            && $phone[1] >= '1'
+            && $phone[1] <= '9'
+            && !str_starts_with($phone, '+90')
+            && strspn($phone, '0123456789', 1) === $len - 1;
+    }
+
+    /**
+     * Checks whether a string satisfies Netgsm OTP v3 strict Turkish mobile E.164 formatting.
+     */
+    public static function isValidOtpRecipient(string $phone): bool
+    {
+        return strlen($phone) === 13
+            && str_starts_with($phone, '+905')
+            && strspn($phone, '0123456789', 4) === 9;
     }
 
     /**
@@ -149,13 +191,90 @@ final class PhoneNumberNormalizer
      */
     public static function isValidBlacklistNumber(string $phone): bool
     {
-        return preg_match(self::BLACKLIST_RECIPIENT_PATTERN, $phone) === 1;
+        return strlen($phone) === 13
+            && str_starts_with($phone, '+90')
+            && strspn($phone, '0123456789', 3) === 10;
+    }
+
+    /**
+     * Zero-alloc C-level fast-path for clean Turkish phone numbers (`+90XXXXXXXXXX`, `05XXXXXXXXX`, `5XXXXXXXXX`, `90XXXXXXXXXX`).
+     */
+    private static function tryFastDomesticE164(string $trimmed): ?string
+    {
+        $len = strlen($trimmed);
+        if ($len === 13 && str_starts_with($trimmed, '+90') && strspn($trimmed, '0123456789', 3) === 10) {
+            return $trimmed;
+        }
+
+        if (strspn($trimmed, '0123456789') !== $len) {
+            return null;
+        }
+
+        if ($len === 11 && $trimmed[0] === '0') {
+            return '+90' . substr($trimmed, 1);
+        }
+
+        if ($len === 10 && in_array($trimmed[0], ['2', '3', '4', '5', '8'], true)) {
+            return '+90' . $trimmed;
+        }
+
+        if ($len === 12 && str_starts_with($trimmed, '90')) {
+            return '+' . $trimmed;
+        }
+
+        return null;
+    }
+
+    private static function tryFastInternationalE164(string $trimmed): ?string
+    {
+        $len = strlen($trimmed);
+        if (
+            $len >= 10
+            && $len <= 16
+            && $trimmed[0] === '+'
+            && $trimmed[1] >= '1'
+            && $trimmed[1] <= '9'
+            && !str_starts_with($trimmed, '+90')
+            && strspn($trimmed, '0123456789', 1) === $len - 1
+        ) {
+            return $trimmed;
+        }
+
+        return null;
+    }
+
+    private static function normalizeLegacyDashInternational(string $trimmed, string $original): string
+    {
+        $len = strlen($trimmed);
+        if ($len >= 10 && $len <= 18 && strspn($trimmed, '0123456789', 1) === $len - 1) {
+            return $trimmed;
+        }
+
+        if ($len < 2 || $trimmed[1] < '0' || $trimmed[1] > '9' || strspn($trimmed, self::ALLOWED_FORMATTING_CHARS, 1) !== $len - 1) {
+            throw new InvalidPhoneNumberException(sprintf('Invalid international Netgsm phone number "%s".', self::safeExcerpt($original)));
+        }
+
+        $digits = str_replace([' ', '(', ')', '.', '/', '-'], '', substr($trimmed, 1));
+        $candidate = '-' . $digits;
+        if (self::isValidSmsRecipient($candidate)) {
+            return $candidate;
+        }
+
+        throw new InvalidPhoneNumberException(sprintf('Invalid international Netgsm phone number "%s".', self::safeExcerpt($original)));
+    }
+
+    private static function hasOnlyAllowedCharacters(string $trimmed): bool
+    {
+        $offset = $trimmed[0] === '+' ? 1 : 0;
+        $remaining = strlen($trimmed) - $offset;
+
+        return $remaining > 0 && strspn($trimmed, self::ALLOWED_FORMATTING_CHARS, $offset) === $remaining;
     }
 
     private static function normalizeToE164(string $raw): string
     {
-        $hasPlus = str_starts_with($raw, '+');
-        $digits = preg_replace('/\D+/', '', $raw) ?? '';
+        $hasPlus = $raw[0] === '+';
+        $digits = str_replace(['+', ' ', '(', ')', '.', '/', '-'], '', $raw);
 
         if ($digits === '') {
             return '';
@@ -165,25 +284,24 @@ final class PhoneNumberNormalizer
             return '+' . $digits;
         }
 
-        if (str_starts_with($digits, '00') && strlen($digits) > 2) {
+        $len = strlen($digits);
+        if ($len > 2 && str_starts_with($digits, '00')) {
             return '+' . substr($digits, 2);
         }
 
-        // Local 11-digit Turkish format: 05XXXXXXXXX or 02XXXXXXXXX
-        if (strlen($digits) === 11 && str_starts_with($digits, '0')) {
+        if ($len === 11 && $digits[0] === '0') {
             return '+90' . substr($digits, 1);
         }
 
-        // Local 10-digit Turkish format without leading zero (mobile 5xx, geo 2xx/3xx/4xx, non-geo 8xx)
-        if (strlen($digits) === 10 && preg_match('/^[23458]\d{9}$/', $digits) === 1) {
+        if ($len === 10 && in_array($digits[0], ['2', '3', '4', '5', '8'], true)) {
             return '+90' . $digits;
         }
 
-        // Domestic 12-digit format with country code: 905XXXXXXXXX
-        if (strlen($digits) === 12 && str_starts_with($digits, '90')) {
-            return '+' . $digits;
-        }
-
         return '+' . $digits;
+    }
+
+    private static function safeExcerpt(string $phone): string
+    {
+        return SecretRedactor::sanitizeLogScalar($phone, null, 64) ?? '';
     }
 }

@@ -29,9 +29,12 @@ final readonly class StatEntry
      */
     public static function fromArray(array $data): self
     {
+        $rawStatus = PayloadCaster::toTrimmedStringOrNull($data['status'] ?? null);
+        $rawFailReason = PayloadCaster::toTrimmedStringOrNull($data['failReason'] ?? null);
+
         return new self(
-            status: is_string($data['status'] ?? null) ? DeliveryStatus::tryFrom($data['status']) : null,
-            failReason: is_string($data['failReason'] ?? null) ? FailReason::tryFrom($data['failReason']) : null,
+            status: $rawStatus !== null ? DeliveryStatus::tryFrom($rawStatus) : null,
+            failReason: $rawFailReason !== null ? (FailReason::tryFrom($rawFailReason) ?? FailReason::UNKNOWN) : null,
             messageCount: PayloadCaster::toNullableInt($data['messageCount'] ?? null),
             totalParts: PayloadCaster::toNullableInt($data['totalParts'] ?? null),
             domestic: PayloadCaster::toBool($data['domestic'] ?? null, true),

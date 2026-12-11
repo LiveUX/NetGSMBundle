@@ -16,14 +16,4 @@ final readonly class IysWebhookPayload
         public array $entries,
     ) {
     }
-
-    /**
-     * @param list<array<string, mixed>> $items
-     */
-    public static function fromList(array $items): self
-    {
-        return new self(
-            entries: array_map(static fn (array $row): IysWebhookEntry => IysWebhookEntry::fromArray($row), $items),
-        );
-    }
 }

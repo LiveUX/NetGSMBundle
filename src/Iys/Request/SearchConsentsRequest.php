@@ -7,6 +7,7 @@ namespace LiveUX\NetgsmBundle\Iys\Request;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Iys\Enum\IysPath;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 
 /**
  * Query payload for `GET /iys/v1/consents` (supports both single and bulk lookups up to 1,000 items).
@@ -14,7 +15,6 @@ use LiveUX\NetgsmBundle\Iys\Enum\IysPath;
 final readonly class SearchConsentsRequest
 {
     private const int MAX_ITEMS = 1000;
-    private const int MAX_BRAND_CODE = 2147483647;
 
     /** @var list<ConsentQueryItem> */
     public array $items;
@@ -30,16 +30,25 @@ final readonly class SearchConsentsRequest
         public ?string $refId = null,
         public ?string $requestId = null,
     ) {
-        $this->items = array_values($items);
-        if ($this->items === []) {
+        if ($items === []) {
             throw new ConfigurationException('SearchConsentsRequest requires at least one ConsentQueryItem.');
         }
-        if (count($this->items) > self::MAX_ITEMS) {
+        if (count($items) > self::MAX_ITEMS) {
             throw new ConfigurationException(sprintf('SearchConsentsRequest accepts at most %d items per call.', self::MAX_ITEMS));
         }
-        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE)) {
-            throw new ConfigurationException(sprintf('SearchConsentsRequest brandCode must be between 1 and %d.', self::MAX_BRAND_CODE));
+
+        $normalizedItems = array_is_list($items) ? $items : array_values($items);
+        foreach ($normalizedItems as $item) {
+            if (!$item instanceof ConsentQueryItem) {
+                throw new ConfigurationException('SearchConsentsRequest items must contain only ConsentQueryItem instances.');
+            }
         }
+
+        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE)) {
+            throw new ConfigurationException(sprintf('SearchConsentsRequest brandCode must be between 1 and %d.', AccountConfig::MAX_IYS_BRAND_CODE));
+        }
+
+        $this->items = $normalizedItems;
     }
 
     /**
@@ -50,8 +59,8 @@ final readonly class SearchConsentsRequest
     public function toQueryArray(AccountConfig $account): array
     {
         $brandCode = $this->brandCode ?? $account->iysBrandCode;
-        if ($brandCode === null || $brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE) {
-            throw new ConfigurationException(sprintf('Valid IYS brandCode (1..%d) is required for GET /consents and account "%s" has no valid iys_brand_code configured.', self::MAX_BRAND_CODE, $account->name));
+        if ($brandCode === null || $brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE) {
+            throw new ConfigurationException(sprintf('Valid IYS brandCode (1..%d) is required for GET /consents and account "%s" has no valid iys_brand_code configured.', AccountConfig::MAX_IYS_BRAND_CODE, $account->name));
         }
 
         $query = ['brandCode' => $brandCode];
@@ -59,8 +68,9 @@ final readonly class SearchConsentsRequest
         if ($this->path !== null) {
             $query['path'] = $this->path->value;
         }
-        if ($this->refId !== null && trim($this->refId) !== '') {
-            $query['refId'] = trim($this->refId);
+        $refId = PayloadCaster::toTrimmedStringOrNull($this->refId);
+        if ($refId !== null) {
+            $query['refId'] = $refId;
         }
 
         if (count($this->items) === 1) {
@@ -75,7 +85,11 @@ final readonly class SearchConsentsRequest
             return $query;
         }
 
-        $query['data'] = array_map(static fn (ConsentQueryItem $item): array => $item->toArray(), $this->items);
+        $serializedItems = [];
+        foreach ($this->items as $item) {
+            $serializedItems[] = $item->toArray();
+        }
+        $query['data'] = $serializedItems;
 
         return $query;
     }

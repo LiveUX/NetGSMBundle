@@ -6,7 +6,10 @@ namespace LiveUX\NetgsmBundle\Sms\Request;
 
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\PhoneNumberNormalizer;
+use LiveUX\NetgsmBundle\Util\VarDumperRedactor;
+use SensitiveParameter;
 
 /**
  * Request payload for `POST /send/otp` (priority single-recipient OTP delivery channel).
@@ -21,15 +24,20 @@ final readonly class SendOtpRequest
 
     public function __construct(
         string $recipient,
+        #[SensitiveParameter]
         public string $text,
         public ?string $sender = null,
         public ?string $appName = null,
         public ?bool $enterprise = null,
         public bool $normalizeRecipient = true,
     ) {
+        VarDumperRedactor::register();
+
         if (trim($text) === '') {
             throw new ConfigurationException('SendOtpRequest text cannot be empty.');
         }
+
+        SendSmsRequest::assertOptionalFieldLimits(null, null, $appName, 'SendOtpRequest');
 
         if ($normalizeRecipient) {
             $this->recipient = PhoneNumberNormalizer::toOtpRecipient($recipient);
@@ -44,25 +52,40 @@ final readonly class SendOtpRequest
 
     /**
      * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'recipient' => $this->recipient,
+            'text' => '[REDACTED OTP]',
+            'sender' => $this->sender,
+            'appName' => $this->appName,
+            'enterprise' => $this->enterprise,
+            'normalizeRecipient' => $this->normalizeRecipient,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
      *
      * @throws ConfigurationException when no sender header is supplied or configured on the account
      */
     public function toArray(AccountConfig $account): array
     {
-        $sender = $this->sender !== null && trim($this->sender) !== '' ? trim($this->sender) : $account->defaultSender;
-        if ($sender === null || trim($sender) === '') {
+        $sender = PayloadCaster::toTrimmedStringOrNull($this->sender) ?? $account->defaultSender;
+        if ($sender === null) {
             throw new ConfigurationException(sprintf('No sender header provided for POST /send/otp and account "%s" has no default_sender configured.', $account->name));
         }
 
         $payload = [
-            'sender' => trim($sender),
+            'sender' => $sender,
             'text' => $this->text,
             'recipient' => $this->recipient,
         ];
 
-        $appName = $this->appName !== null && trim($this->appName) !== '' ? trim($this->appName) : $account->appName;
-        if ($appName !== null && trim($appName) !== '') {
-            $payload['appName'] = trim($appName);
+        $appName = PayloadCaster::toTrimmedStringOrNull($this->appName) ?? $account->appName;
+        if ($appName !== null) {
+            $payload['appName'] = $appName;
         }
 
         return $payload;

@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Config;
 
+use LiveUX\NetgsmBundle\Auth\Token;
 use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
+use LiveUX\NetgsmBundle\Util\UrlValidator;
+use LiveUX\NetgsmBundle\Util\VarDumperRedactor;
+use SensitiveParameter;
 
 /**
  * Immutable configuration profile for a single Netgsm API account.
@@ -27,6 +31,9 @@ final readonly class AccountConfig
     public const string LIVE_IYS_BASE_URL = 'https://ext-api.netgsm.com.tr/iys/v1';
     public const string LIVE_WHATSAPP_BASE_URL = 'https://whatsappapi.netgsm.com.tr/v1/netgsm/whatsapp';
     public const string LIVE_LEGACY_BASE_URL = 'https://api.netgsm.com.tr';
+    public const int MAX_IYS_BRAND_CODE = 2_147_483_647;
+    public const int MAX_APP_NAME_LENGTH = 50;
+    public const int MAX_PARTNER_CODE_LENGTH = 32;
 
     public string $name;
     public ?string $apiKey;
@@ -49,12 +56,24 @@ final readonly class AccountConfig
     public ?string $whatsappFrom;
     public ?string $legacyBaseUrl;
 
+    /**
+     * Non-sensitive SHA-256 fingerprint over all configuration fields used for O(1) client pool lookup.
+     */
+    public string $configHash;
+
+    private string $defaultCacheFingerprint;
+
+    private string $iysCacheFingerprint;
+
     public function __construct(
         string $name,
         public bool $sandbox = false,
+        #[SensitiveParameter]
         ?string $apiKey = null,
         ?string $username = null,
+        #[SensitiveParameter]
         ?string $password = null,
+        #[SensitiveParameter]
         ?string $accessToken = null,
         string $scope = 'sms',
         ?string $defaultSender = null,
@@ -72,33 +91,62 @@ final readonly class AccountConfig
         ?string $whatsappBaseUrl = null,
         ?string $whatsappFrom = null,
         ?string $legacyBaseUrl = null,
+        #[SensitiveParameter]
         ?string $iysApiKey = null,
         string $iysScope = 'iys',
     ) {
+        VarDumperRedactor::register();
+
         if (!is_finite($timeout)) {
             throw new ConfigurationException('Netgsm account timeout must be a finite number.');
         }
 
-        $this->name = trim($name) !== '' ? trim($name) : 'default';
-        $this->apiKey = self::nullableString($apiKey);
-        $this->iysApiKey = self::nullableString($iysApiKey);
-        $this->username = self::nullableString($username);
+        $normalizedAccessToken = PayloadCaster::toTrimmedStringOrNull($accessToken);
+        if ($normalizedAccessToken !== null && preg_match(Token::BEARER_TOKEN_PATTERN, $normalizedAccessToken) !== 1) {
+            throw new ConfigurationException('Netgsm account access_token must contain only printable non-whitespace ASCII characters (max 8192 bytes).');
+        }
+
+        $normalizedAppName = PayloadCaster::toTrimmedStringOrNull($appName);
+        if ($normalizedAppName !== null && mb_strlen($normalizedAppName, 'UTF-8') > self::MAX_APP_NAME_LENGTH) {
+            throw new ConfigurationException(sprintf('Netgsm account app_name cannot exceed %d characters.', self::MAX_APP_NAME_LENGTH));
+        }
+
+        $normalizedPartnerCode = PayloadCaster::toTrimmedStringOrNull($partnerCode);
+        if ($normalizedPartnerCode !== null && mb_strlen($normalizedPartnerCode, 'UTF-8') > self::MAX_PARTNER_CODE_LENGTH) {
+            throw new ConfigurationException(sprintf('Netgsm account partner_code cannot exceed %d characters.', self::MAX_PARTNER_CODE_LENGTH));
+        }
+
+        if ($iysBrandCode !== null && ($iysBrandCode < 1 || $iysBrandCode > self::MAX_IYS_BRAND_CODE)) {
+            throw new ConfigurationException(sprintf('Netgsm account iys_brand_code must be between 1 and %d.', self::MAX_IYS_BRAND_CODE));
+        }
+
+        $this->name = PayloadCaster::toTrimmedStringOrNull($name) ?? 'default';
+        $this->apiKey = PayloadCaster::toTrimmedStringOrNull($apiKey);
+        $this->iysApiKey = PayloadCaster::toTrimmedStringOrNull($iysApiKey);
+        $this->username = PayloadCaster::toTrimmedStringOrNull($username);
         $this->password = self::nullablePassword($password);
-        $this->accessToken = self::nullableString($accessToken);
-        $this->scope = self::nullableString($scope) ?? 'sms';
-        $this->iysScope = self::nullableString($iysScope) ?? 'iys';
-        $this->defaultSender = self::nullableString($defaultSender);
-        $this->appName = self::nullableString($appName);
-        $this->partnerCode = self::nullableString($partnerCode);
-        $this->authBaseUrl = self::nullableUrl($authBaseUrl, 'auth_base_url');
-        $this->smsBaseUrl = self::nullableUrl($smsBaseUrl, 'sms_base_url');
+        $this->accessToken = $normalizedAccessToken;
+        $this->scope = PayloadCaster::toTrimmedStringOrNull($scope) ?? 'sms';
+        $this->iysScope = PayloadCaster::toTrimmedStringOrNull($iysScope) ?? 'iys';
+        $this->defaultSender = PayloadCaster::toTrimmedStringOrNull($defaultSender);
+        $this->appName = $normalizedAppName;
+        $this->partnerCode = $normalizedPartnerCode;
+        $this->authBaseUrl = UrlValidator::assertBaseUrl($authBaseUrl, 'auth_base_url');
+        $this->smsBaseUrl = UrlValidator::assertBaseUrl($smsBaseUrl, 'sms_base_url');
         $this->timeout = max(1.0, $timeout);
         $this->tokenLeeway = max(0, $tokenLeeway);
-        $this->iysBaseUrl = self::nullableUrl($iysBaseUrl, 'iys_base_url');
-        $this->iysBrandCode = $iysBrandCode !== null && $iysBrandCode > 0 ? $iysBrandCode : null;
-        $this->whatsappBaseUrl = self::nullableUrl($whatsappBaseUrl, 'whatsapp_base_url');
-        $this->whatsappFrom = self::nullableString($whatsappFrom);
-        $this->legacyBaseUrl = self::nullableUrl($legacyBaseUrl, 'legacy_base_url');
+        $this->iysBaseUrl = UrlValidator::assertBaseUrl($iysBaseUrl, 'iys_base_url');
+        $this->iysBrandCode = $iysBrandCode;
+        $this->whatsappBaseUrl = UrlValidator::assertBaseUrl($whatsappBaseUrl, 'whatsapp_base_url');
+        $this->whatsappFrom = PayloadCaster::toTrimmedStringOrNull($whatsappFrom);
+        $this->legacyBaseUrl = UrlValidator::assertBaseUrl($legacyBaseUrl, 'legacy_base_url');
+
+        $this->defaultCacheFingerprint = $this->computeCacheFingerprint($this->scope, false);
+        $sharesRefreshGrant = $this->iysApiKey === null && $this->apiKey !== null && !($this->sandbox && $this->hasCredentials());
+        $this->iysCacheFingerprint = ($this->iysScope === $this->scope && $this->iysApiKey === null) || $sharesRefreshGrant
+            ? $this->defaultCacheFingerprint
+            : $this->computeCacheFingerprint($this->iysScope, true);
+        $this->configHash = $this->computeConfigHash();
     }
 
     /**
@@ -106,56 +154,55 @@ final readonly class AccountConfig
      *
      * @param array<string, mixed> $data
      */
-    public static function fromArray(string $name, array $data): self
+    public static function fromArray(string $name, #[SensitiveParameter] array $data): self
     {
-        $iysBrandCode = PayloadCaster::toNullableInt($data['iys_brand_code'] ?? null);
-
-        $rawEncodingValue = $data['default_encoding'] ?? SmsEncoding::DEFAULT->value;
-        if (!is_string($rawEncodingValue)) {
-            throw new ConfigurationException(sprintf('Invalid default_encoding for Netgsm account "%s": expected string.', $name));
-        }
-        $rawEncoding = strtoupper(trim($rawEncodingValue));
-        $defaultEncoding = SmsEncoding::tryFrom($rawEncoding);
-        if ($defaultEncoding === null) {
-            throw new ConfigurationException(sprintf('Invalid default_encoding "%s" for Netgsm account "%s". Allowed: DEFAULT, TURKISH, UNICODE.', $rawEncoding, $name));
-        }
-
-        $rawIysFilterValue = $data['default_iys_filter'] ?? IysFilter::NONE->value;
-        if (!is_string($rawIysFilterValue)) {
-            throw new ConfigurationException(sprintf('Invalid default_iys_filter for Netgsm account "%s": expected string.', $name));
-        }
-        $rawIysFilter = strtoupper(trim($rawIysFilterValue));
-        $defaultIysFilter = IysFilter::tryFrom($rawIysFilter);
-        if ($defaultIysFilter === null) {
-            throw new ConfigurationException(sprintf('Invalid default_iys_filter "%s" for Netgsm account "%s". Allowed: NONE, BRAND, RETAILER, BRAND_AND_RETAILER.', $rawIysFilter, $name));
-        }
+        $defaultEncoding = self::parseEncoding($data['default_encoding'] ?? SmsEncoding::DEFAULT->value, $name);
+        $defaultIysFilter = self::parseIysFilter($data['default_iys_filter'] ?? IysFilter::NONE->value, $name);
 
         return new self(
             name: $name,
             sandbox: PayloadCaster::toBool($data['sandbox'] ?? null, false),
-            apiKey: self::nullableString($data['api_key'] ?? null),
-            username: self::nullableString($data['username'] ?? null),
+            apiKey: PayloadCaster::toTrimmedStringOrNull($data['api_key'] ?? null, allowInt: true),
+            username: PayloadCaster::toTrimmedStringOrNull($data['username'] ?? null, allowInt: true),
             password: self::nullablePassword($data['password'] ?? null),
-            accessToken: self::nullableString($data['access_token'] ?? null),
-            scope: self::nullableString($data['scope'] ?? null) ?? 'sms',
-            defaultSender: self::nullableString($data['default_sender'] ?? null),
+            accessToken: PayloadCaster::toTrimmedStringOrNull($data['access_token'] ?? null, allowInt: true),
+            scope: PayloadCaster::toTrimmedStringOrNull($data['scope'] ?? null, allowInt: true) ?? 'sms',
+            defaultSender: PayloadCaster::toTrimmedStringOrNull($data['default_sender'] ?? null, allowInt: true),
             defaultEncoding: $defaultEncoding,
             defaultIysFilter: $defaultIysFilter,
-            appName: self::nullableString($data['app_name'] ?? null),
-            partnerCode: self::nullableString($data['partner_code'] ?? null),
+            appName: PayloadCaster::toTrimmedStringOrNull($data['app_name'] ?? null, allowInt: true),
+            partnerCode: PayloadCaster::toTrimmedStringOrNull($data['partner_code'] ?? null, allowInt: true),
             enterpriseOtp: PayloadCaster::toBool($data['enterprise_otp'] ?? null, false),
-            authBaseUrl: self::nullableUrl($data['auth_base_url'] ?? null, 'auth_base_url'),
-            smsBaseUrl: self::nullableUrl($data['sms_base_url'] ?? null, 'sms_base_url'),
-            timeout: max(1.0, self::parseTimeout($data['timeout'] ?? null, $name)),
-            tokenLeeway: max(0, PayloadCaster::toInt($data['token_leeway'] ?? null, 300)),
-            iysBaseUrl: self::nullableUrl($data['iys_base_url'] ?? null, 'iys_base_url'),
-            iysBrandCode: $iysBrandCode !== null && $iysBrandCode > 0 ? $iysBrandCode : null,
-            whatsappBaseUrl: self::nullableUrl($data['whatsapp_base_url'] ?? null, 'whatsapp_base_url'),
-            whatsappFrom: self::nullableString($data['whatsapp_from'] ?? null),
-            legacyBaseUrl: self::nullableUrl($data['legacy_base_url'] ?? null, 'legacy_base_url'),
-            iysApiKey: self::nullableString($data['iys_api_key'] ?? null),
-            iysScope: self::nullableString($data['iys_scope'] ?? null) ?? 'iys',
+            authBaseUrl: self::rawOptionalUrl($data['auth_base_url'] ?? null, 'auth_base_url'),
+            smsBaseUrl: self::rawOptionalUrl($data['sms_base_url'] ?? null, 'sms_base_url'),
+            timeout: self::parseTimeout($data['timeout'] ?? null, $name),
+            tokenLeeway: PayloadCaster::toInt($data['token_leeway'] ?? null, 300),
+            iysBaseUrl: self::rawOptionalUrl($data['iys_base_url'] ?? null, 'iys_base_url'),
+            iysBrandCode: self::parseBrandCode($data['iys_brand_code'] ?? null, $name),
+            whatsappBaseUrl: self::rawOptionalUrl($data['whatsapp_base_url'] ?? null, 'whatsapp_base_url'),
+            whatsappFrom: PayloadCaster::toTrimmedStringOrNull($data['whatsapp_from'] ?? null, allowInt: true),
+            legacyBaseUrl: self::rawOptionalUrl($data['legacy_base_url'] ?? null, 'legacy_base_url'),
+            iysApiKey: PayloadCaster::toTrimmedStringOrNull($data['iys_api_key'] ?? null, allowInt: true),
+            iysScope: PayloadCaster::toTrimmedStringOrNull($data['iys_scope'] ?? null, allowInt: true) ?? 'iys',
         );
+    }
+
+    /**
+     * Masks sensitive credentials in `var_dump()`, `print_r()`, and Symfony `VarDumper` dumps.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        $vars = get_object_vars($this);
+        foreach (['apiKey', 'iysApiKey', 'password', 'accessToken'] as $secretKey) {
+            if ($vars[$secretKey] !== null) {
+                $vars[$secretKey] = '[REDACTED]';
+            }
+        }
+        unset($vars['defaultCacheFingerprint'], $vars['iysCacheFingerprint']);
+
+        return $vars;
     }
 
     /**
@@ -207,13 +254,17 @@ final readonly class AccountConfig
     }
 
     /**
-     * Returns the effective API key for a given OAuth scope (`iys` falls back to primary `apiKey`).
+     * Returns the effective API key for a given OAuth scope (`iys` falls back to primary `apiKey`, while
+     * default SMS calls with `$scope === null` never hijack `iysApiKey` even if `iysScope === scope`).
      */
     public function getEffectiveApiKey(?string $scope = null): ?string
     {
-        $effectiveScope = self::nullableString($scope) ?? $this->scope;
+        $explicitScope = PayloadCaster::toTrimmedStringOrNull($scope);
+        if ($explicitScope === null) {
+            return $this->apiKey;
+        }
 
-        if ($effectiveScope === $this->iysScope && $this->iysApiKey !== null) {
+        if ($explicitScope === $this->iysScope && $this->iysApiKey !== null && ($explicitScope !== $this->scope || $this->apiKey === null)) {
             return $this->iysApiKey;
         }
 
@@ -249,23 +300,34 @@ final readonly class AccountConfig
      */
     public function hasAnyAuthentication(): bool
     {
-        return $this->hasApiKey() || $this->iysApiKey !== null || $this->hasCredentials() || $this->hasStaticAccessToken();
+        return $this->apiKey !== null || $this->iysApiKey !== null || $this->hasCredentials() || $this->hasStaticAccessToken();
     }
 
     /**
-     * Computes a non-sensitive deterministic fingerprint used to isolate cache entries
-     * when credentials, OAuth grant scope, or environment settings change.
-     *
-     * Because `POST /auth/v3/token/refresh` takes no `scope` parameter and Netgsm invalidates
-     * the previous access token on each refresh, API-key (`refresh_token`) auth normalizes
-     * the grant marker to `'refresh_token'` so SMS v3 and IYS v1 sharing a single `api_key`
-     * share one cached token and distributed lock instead of invalidating each other.
-     * Separate `api_key` vs `iys_api_key` values remain isolated via `$effectiveApiKey`.
+     * Returns the precomputed (or scope-specific) non-sensitive deterministic cache fingerprint.
      */
     public function getCacheFingerprint(?string $scopeOverride = null): string
     {
-        $effectiveScope = self::nullableString($scopeOverride) ?? $this->scope;
-        $effectiveApiKey = $this->getEffectiveApiKey($effectiveScope);
+        if ($scopeOverride === null) {
+            return $this->defaultCacheFingerprint;
+        }
+
+        $effectiveScope = PayloadCaster::toTrimmedStringOrNull($scopeOverride) ?? $this->scope;
+        if ($effectiveScope === $this->scope) {
+            return $this->defaultCacheFingerprint;
+        }
+        if ($effectiveScope === $this->iysScope) {
+            return $this->iysCacheFingerprint;
+        }
+
+        return $this->computeCacheFingerprint($effectiveScope, false);
+    }
+
+    private function computeCacheFingerprint(string $effectiveScope, bool $preferIysKey): string
+    {
+        $effectiveApiKey = $preferIysKey && $this->iysApiKey !== null
+            ? $this->iysApiKey
+            : $this->getEffectiveApiKey($effectiveScope);
         $usesRefreshTokenGrant = $effectiveApiKey !== null && !($this->sandbox && $this->hasCredentials());
 
         $material = json_encode([
@@ -282,22 +344,90 @@ final readonly class AccountConfig
         return substr(hash('sha256', $material), 0, 32);
     }
 
-    private static function nullableString(mixed $value): ?string
+    private function computeConfigHash(): string
     {
-        if (is_int($value)) {
-            return (string) $value;
+        return hash('sha256', json_encode([
+            $this->defaultCacheFingerprint,
+            $this->iysCacheFingerprint,
+            $this->scope,
+            $this->iysScope,
+            $this->defaultSender ?? '',
+            $this->defaultEncoding->value,
+            $this->defaultIysFilter->value,
+            $this->appName ?? '',
+            $this->partnerCode ?? '',
+            $this->enterpriseOtp,
+            $this->timeout,
+            $this->tokenLeeway,
+            $this->authBaseUrl,
+            $this->smsBaseUrl,
+            $this->iysBaseUrl,
+            $this->whatsappBaseUrl,
+            $this->legacyBaseUrl,
+            $this->getEffectiveSmsBaseUrl(),
+            $this->getEffectiveIysBaseUrl(),
+            $this->iysBrandCode ?? 0,
+            $this->getEffectiveWhatsAppBaseUrl(),
+            $this->whatsappFrom ?? '',
+            $this->getEffectiveLegacyBaseUrl(),
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private static function parseEncoding(mixed $rawValue, string $name): SmsEncoding
+    {
+        if (!is_string($rawValue)) {
+            throw new ConfigurationException(sprintf('Invalid default_encoding for Netgsm account "%s": expected string.', $name));
+        }
+        $rawEncoding = strtoupper(trim($rawValue));
+        $encoding = SmsEncoding::tryFrom($rawEncoding);
+        if ($encoding === null) {
+            throw new ConfigurationException(sprintf('Invalid default_encoding "%s" for Netgsm account "%s". Allowed: DEFAULT, TURKISH, UNICODE.', $rawEncoding, $name));
         }
 
-        if (!is_string($value)) {
+        return $encoding;
+    }
+
+    private static function parseIysFilter(mixed $rawValue, string $name): IysFilter
+    {
+        if (!is_string($rawValue)) {
+            throw new ConfigurationException(sprintf('Invalid default_iys_filter for Netgsm account "%s": expected string.', $name));
+        }
+        $rawIysFilter = strtoupper(trim($rawValue));
+        $filter = IysFilter::tryFrom($rawIysFilter);
+        if ($filter === null) {
+            throw new ConfigurationException(sprintf('Invalid default_iys_filter "%s" for Netgsm account "%s". Allowed: NONE, BRAND, RETAILER, BRAND_AND_RETAILER.', $rawIysFilter, $name));
+        }
+
+        return $filter;
+    }
+
+    private static function parseBrandCode(mixed $value, string $accountName): ?int
+    {
+        if ($value === null || (is_string($value) && trim($value) === '')) {
             return null;
         }
 
-        $trimmed = trim($value);
+        $parsed = PayloadCaster::toNullableInt($value);
+        if ($parsed === null) {
+            throw new ConfigurationException(sprintf('Invalid iys_brand_code for Netgsm account "%s": expected integer between 1 and %d.', $accountName, self::MAX_IYS_BRAND_CODE));
+        }
 
-        return $trimmed === '' ? null : $trimmed;
+        return $parsed;
     }
 
-    private static function nullablePassword(mixed $value): ?string
+    private static function rawOptionalUrl(mixed $value, string $field): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        if (!is_string($value) && !is_int($value)) {
+            throw new ConfigurationException(sprintf('Netgsm account "%s" must be a valid http(s) base URL string.', $field));
+        }
+
+        return (string) $value;
+    }
+
+    private static function nullablePassword(#[SensitiveParameter] mixed $value): ?string
     {
         if (is_int($value)) {
             return (string) $value;
@@ -339,35 +469,5 @@ final readonly class AccountConfig
         }
 
         throw new ConfigurationException(sprintf('Invalid timeout for Netgsm account "%s": expected a finite numeric value.', $accountName));
-    }
-
-    private static function nullableUrl(mixed $value, string $field): ?string
-    {
-        $normalized = self::nullableString($value);
-        if ($normalized === null) {
-            return null;
-        }
-
-        if (preg_match('/[\s\x00-\x1F\x7F]/', $normalized) === 1) {
-            throw new ConfigurationException(sprintf('Netgsm account "%s" must not contain whitespace or control characters.', $field));
-        }
-
-        $parts = parse_url($normalized);
-        $scheme = is_array($parts) && isset($parts['scheme']) ? strtolower($parts['scheme']) : '';
-        $host = is_array($parts) && isset($parts['host']) ? $parts['host'] : '';
-
-        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
-            throw new ConfigurationException(sprintf('Netgsm account "%s" must be a valid http(s) base URL with a host.', $field));
-        }
-
-        if (isset($parts['user']) || isset($parts['pass'])) {
-            throw new ConfigurationException(sprintf('Netgsm account "%s" must not embed credentials in the URL.', $field));
-        }
-
-        if (isset($parts['query']) || isset($parts['fragment'])) {
-            throw new ConfigurationException(sprintf('Netgsm account "%s" must not contain query parameters or fragments.', $field));
-        }
-
-        return rtrim($normalized, '/');
     }
 }

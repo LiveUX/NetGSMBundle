@@ -141,12 +141,19 @@ final class LiveUXHubDataCollector extends DataCollector
                 continue;
             }
             $entryLabel = is_string($entry['label'] ?? null) ? $entry['label'] : '';
-            $entryValue = is_string($entry['value'] ?? null) ? $entry['value'] : (is_scalar($entry['value'] ?? null) ? (string) $entry['value'] : '');
+            $rawVal = $entry['value'] ?? null;
+            $entryValue = match (true) {
+                is_string($rawVal) => $rawVal,
+                is_int($rawVal) => (string) $rawVal,
+                is_float($rawVal) && is_finite($rawVal) => (string) $rawVal,
+                is_bool($rawVal) => $rawVal ? 'true' : 'false',
+                default => '',
+            };
             if ($entryLabel === '') {
                 continue;
             }
             $item = ['label' => $entryLabel, 'value' => $entryValue];
-            if (is_string($entry['status'] ?? null) && $entry['status'] !== '') {
+            if (is_string($entry['status'] ?? null) && in_array($entry['status'], ['red', 'yellow', 'green'], true)) {
                 $item['status'] = $entry['status'];
             }
             $metrics[] = $item;

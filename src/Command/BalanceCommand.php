@@ -9,6 +9,7 @@ use LiveUX\NetgsmBundle\Enum\BalanceServiceGroup;
 use LiveUX\NetgsmBundle\Enum\BalanceType;
 use LiveUX\NetgsmBundle\Exception\NetgsmExceptionInterface;
 use LiveUX\NetgsmBundle\NetgsmManagerInterface;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -48,13 +49,14 @@ final class BalanceCommand extends Command
             return Command::FAILURE;
         }
         $stipRaw = trim((string) $input->getOption('stip'));
+        $stipInt = ctype_digit($stipRaw) ? PayloadCaster::toNullableInt($stipRaw) : null;
+        $balanceType = $stipInt !== null ? BalanceType::tryFrom($stipInt) : null;
 
-        if (!ctype_digit($stipRaw) || BalanceType::tryFrom((int) $stipRaw) === null) {
+        if ($balanceType === null) {
             $io->error(sprintf('Invalid --stip value "%s". Allowed: 1 (assets), 2 (summary), 3 (assets + credit).', $stipRaw));
 
             return Command::FAILURE;
         }
-        $balanceType = BalanceType::from((int) $stipRaw);
         $serviceGroup = $this->resolveServiceGroup($input->getOption('service'), $balanceType, $io);
         if ($serviceGroup === false) {
             return Command::FAILURE;
@@ -70,9 +72,9 @@ final class BalanceCommand extends Command
                 $summary = $client->getBalanceSummary();
                 $summaryType = $summary->type ?? ($summary->isPostpaid() ? 'Postpaid' : ($summary->balanceRaw === null ? 'None' : 'TRY Credit'));
                 $io->definitionList(
-                    ['Code' => $summary->code],
-                    ['Balance' => $summary->balanceRaw ?? '<none>'],
-                    ['Type' => $summaryType],
+                    ['Code' => CliOptionParser::sanitizeOutput($summary->code, '')],
+                    ['Balance' => $summary->balanceRaw !== null ? CliOptionParser::sanitizeOutput($summary->balanceRaw, '') : '<none>'],
+                    ['Type' => CliOptionParser::sanitizeOutput($summaryType, '')],
                 );
 
                 return Command::SUCCESS;
@@ -88,7 +90,7 @@ final class BalanceCommand extends Command
 
             $rows = [];
             foreach ($response->entries as $entry) {
-                $rows[] = [$entry->balanceName, $entry->amountRaw];
+                $rows[] = [CliOptionParser::sanitizeOutput($entry->balanceName, ''), CliOptionParser::sanitizeOutput($entry->amountRaw, '')];
             }
 
             $io->table(['Asset / Package', 'Remaining Amount'], $rows);

@@ -129,7 +129,7 @@ final class DoctorCommand extends Command
         if ($account->hasStaticAccessToken()) {
             $modes[] = 'Static Bearer Token';
         }
-        if ($account->hasApiKey()) {
+        if ($account->apiKey !== null) {
             $modes[] = 'API Key (refresh_token)';
         }
         if ($account->iysApiKey !== null) {

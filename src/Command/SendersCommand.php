@@ -55,17 +55,23 @@ final class SendersCommand extends Command
             if ($newDefault !== null) {
                 $updated = $client->setDefaultSender($newDefault);
                 $updatedName = $updated->sender !== null ? $updated->sender->name : null;
-                $io->success(sprintf('Default sender header updated to "%s".', $updatedName ?? $newDefault));
+                $io->success(sprintf('Default sender header updated to "%s".', CliOptionParser::sanitizeOutput($updatedName ?? $newDefault, '')));
             }
 
             $defaultEntry = $client->getDefaultSender()->sender;
             $defaultSender = $defaultEntry !== null ? $defaultEntry->name : null;
             $senders = $client->getSenders();
 
+            if ($senders->senders === []) {
+                $io->info('No sender headers registered on this account.');
+
+                return Command::SUCCESS;
+            }
+
             $rows = [];
             foreach ($senders->senders as $entry) {
                 $rows[] = [
-                    $entry->name ?? '—',
+                    CliOptionParser::sanitizeOutput($entry->name),
                     $entry->type->value,
                     (string) $entry->brandCode,
                     $entry->usable ? 'Yes' : 'No',

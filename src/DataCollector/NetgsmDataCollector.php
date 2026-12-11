@@ -244,7 +244,7 @@ final class NetgsmDataCollector extends AbstractDataCollector
         if ($account->hasStaticAccessToken()) {
             $authModes[] = 'static_token';
         }
-        if ($account->hasApiKey()) {
+        if ($account->apiKey !== null) {
             $authModes[] = 'api_key';
         }
         if ($account->iysApiKey !== null) {

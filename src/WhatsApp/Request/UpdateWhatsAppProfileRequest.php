@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\NetgsmBundle\WhatsApp\Request;
 
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
+use LiveUX\NetgsmBundle\Util\UrlValidator;
 
 /**
  * Partial update payload for `POST /profile/setting` (only non-null fields are transmitted).
@@ -42,17 +43,16 @@ final readonly class UpdateWhatsAppProfileRequest
 
         $normalizedWebsites = null;
         if ($websites !== null) {
-            $normalizedWebsites = [];
-            foreach (array_values($websites) as $website) {
-                $trimmedSite = trim($website);
-                $scheme = strtolower((string) parse_url($trimmedSite, \PHP_URL_SCHEME));
-                if ($trimmedSite === '' || filter_var($trimmedSite, \FILTER_VALIDATE_URL) === false || !in_array($scheme, ['http', 'https'], true)) {
-                    throw new ConfigurationException(sprintf('UpdateWhatsAppProfileRequest website "%s" must be a valid http(s) URL.', $website));
-                }
-                $normalizedWebsites[] = $trimmedSite;
-            }
-            if (count($normalizedWebsites) > 2) {
+            if (count($websites) > 2) {
                 throw new ConfigurationException('UpdateWhatsAppProfileRequest accepts at most 2 website URLs.');
+            }
+            $normalizedWebsites = [];
+            foreach ($websites as $website) {
+                /* @phpstan-ignore function.alreadyNarrowedType */
+                if (!is_string($website)) {
+                    throw new ConfigurationException('UpdateWhatsAppProfileRequest websites must contain only URL strings.');
+                }
+                $normalizedWebsites[] = UrlValidator::assertPublicHttpUrl($website, 'UpdateWhatsAppProfileRequest website', forbidFragment: false);
             }
         }
 

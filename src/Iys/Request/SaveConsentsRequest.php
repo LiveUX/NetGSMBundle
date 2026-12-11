@@ -7,6 +7,7 @@ namespace LiveUX\NetgsmBundle\Iys\Request;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Iys\Enum\IysPath;
+use LiveUX\NetgsmBundle\Util\PayloadCaster;
 
 /**
  * Request payload for `POST /iys/v1/consents` (saves up to 500 consents per call).
@@ -14,7 +15,6 @@ use LiveUX\NetgsmBundle\Iys\Enum\IysPath;
 final readonly class SaveConsentsRequest
 {
     private const int MAX_PERMISSIONS = 500;
-    private const int MAX_BRAND_CODE = 2147483647;
 
     /** @var list<ConsentRecord> */
     public array $permissions;
@@ -29,16 +29,26 @@ final readonly class SaveConsentsRequest
         public ?string $refId = null,
         public ?string $requestId = null,
     ) {
-        $this->permissions = array_values($permissions);
-        if ($this->permissions === []) {
+        if ($permissions === []) {
             throw new ConfigurationException('SaveConsentsRequest requires at least one ConsentRecord.');
         }
-        if (count($this->permissions) > self::MAX_PERMISSIONS) {
+        if (count($permissions) > self::MAX_PERMISSIONS) {
             throw new ConfigurationException(sprintf('SaveConsentsRequest accepts at most %d permissions per call.', self::MAX_PERMISSIONS));
         }
-        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE)) {
-            throw new ConfigurationException(sprintf('SaveConsentsRequest brandCode must be between 1 and %d.', self::MAX_BRAND_CODE));
+
+        $normalizedPermissions = array_is_list($permissions) ? $permissions : array_values($permissions);
+        foreach ($normalizedPermissions as $record) {
+            /* @phpstan-ignore instanceof.alwaysTrue */
+            if (!$record instanceof ConsentRecord) {
+                throw new ConfigurationException('SaveConsentsRequest permissions must contain only ConsentRecord instances.');
+            }
         }
+
+        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE)) {
+            throw new ConfigurationException(sprintf('SaveConsentsRequest brandCode must be between 1 and %d.', AccountConfig::MAX_IYS_BRAND_CODE));
+        }
+
+        $this->permissions = $normalizedPermissions;
     }
 
     /**
@@ -49,20 +59,26 @@ final readonly class SaveConsentsRequest
     public function toArray(AccountConfig $account): array
     {
         $brandCode = $this->brandCode ?? $account->iysBrandCode;
-        if ($brandCode === null || $brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE) {
-            throw new ConfigurationException(sprintf('Valid IYS brandCode (1..%d) is required for POST /consents and account "%s" has no valid iys_brand_code configured.', self::MAX_BRAND_CODE, $account->name));
+        if ($brandCode === null || $brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE) {
+            throw new ConfigurationException(sprintf('Valid IYS brandCode (1..%d) is required for POST /consents and account "%s" has no valid iys_brand_code configured.', AccountConfig::MAX_IYS_BRAND_CODE, $account->name));
+        }
+
+        $serializedPermissions = [];
+        foreach ($this->permissions as $record) {
+            $serializedPermissions[] = $record->toArray();
         }
 
         $payload = [
             'brandCode' => $brandCode,
-            'permissions' => array_map(static fn (ConsentRecord $record): array => $record->toArray(), $this->permissions),
+            'permissions' => $serializedPermissions,
         ];
 
         if ($this->path !== null) {
             $payload['path'] = $this->path->value;
         }
-        if ($this->refId !== null && trim($this->refId) !== '') {
-            $payload['refId'] = trim($this->refId);
+        $refId = PayloadCaster::toTrimmedStringOrNull($this->refId);
+        if ($refId !== null) {
+            $payload['refId'] = $refId;
         }
 
         return $payload;

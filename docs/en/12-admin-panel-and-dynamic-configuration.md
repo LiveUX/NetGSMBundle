@@ -188,8 +188,8 @@ final readonly class DatabaseAccountConfigProvider implements AccountConfigProvi
             username: $entity->getUsername(),
             password: $this->encryptor->decrypt($entity->getPasswordEncrypted()),
             defaultSender: $entity->getDefaultSender(),
-            defaultEncoding: SmsEncoding::from($entity->getDefaultEncoding()),
-            defaultIysFilter: IysFilter::from($entity->getDefaultIysFilter()),
+            defaultEncoding: SmsEncoding::tryFrom(strtoupper(trim($entity->getDefaultEncoding()))) ?? SmsEncoding::DEFAULT,
+            defaultIysFilter: IysFilter::tryFrom(strtoupper(trim($entity->getDefaultIysFilter()))) ?? IysFilter::NONE,
             enterpriseOtp: $entity->isEnterpriseOtp(),
             iysBrandCode: $entity->getIysBrandCode(),
             whatsappFrom: $entity->getWhatsappFrom(),
@@ -231,7 +231,7 @@ final readonly class DatabaseAccountConfigProvider implements AccountConfigProvi
 
 ### Optional: Dynamic Webhook Secret Headers (`WebhookConfigProviderInterface`)
 
-If administrators can also enable/disable webhooks or rotate webhook secret headers (`report_header`, `inbox_header`, `whatsapp_header`, `voice_header`, `iys_header`) from the Admin Panel, decorate `LiveUX\NetgsmBundle\Config\WebhookConfigProviderInterface` in the same way:
+If administrators can also enable/disable webhooks, restrict trusted source IPs, or rotate webhook secret headers (`report_header`, `inbox_header`, `whatsapp_header`, `voice_header`, `iys_header`) from the Admin Panel, decorate `LiveUX\NetgsmBundle\Config\WebhookConfigProviderInterface` (and optionally implement `WebhookSecurityConfigProviderInterface` for dynamic `getWebhookTrustedIps()` and `getMaxWebhookPayloadBytes()`):
 
 ```php
 <?php
@@ -243,12 +243,14 @@ namespace App\Netgsm;
 use App\Entity\NetgsmWebhookSettings;
 use App\Security\SecretBoxEncryptor;
 use Doctrine\ORM\EntityManagerInterface;
+use LiveUX\NetgsmBundle\Config\NetgsmConfig;
 use LiveUX\NetgsmBundle\Config\WebhookConfigProviderInterface;
+use LiveUX\NetgsmBundle\Config\WebhookSecurityConfigProviderInterface;
 use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
 use Symfony\Component\DependencyInjection\Attribute\AutowireDecorated;
 
 #[AsDecorator(decorates: WebhookConfigProviderInterface::class)]
-final readonly class DatabaseWebhookConfigProvider implements WebhookConfigProviderInterface
+final readonly class DatabaseWebhookConfigProvider implements WebhookSecurityConfigProviderInterface
 {
     public function __construct(
         #[AutowireDecorated]
@@ -306,6 +308,20 @@ final readonly class DatabaseWebhookConfigProvider implements WebhookConfigProvi
 
         return ($row !== null ? $this->encryptor->decrypt($row->getIysHeaderEncrypted()) : null)
             ?? $this->inner->getIysWebhookHeader();
+    }
+
+    public function getWebhookTrustedIps(): array
+    {
+        return $this->inner instanceof WebhookSecurityConfigProviderInterface
+            ? $this->inner->getWebhookTrustedIps()
+            : [];
+    }
+
+    public function getMaxWebhookPayloadBytes(): int
+    {
+        return $this->inner instanceof WebhookSecurityConfigProviderInterface
+            ? $this->inner->getMaxWebhookPayloadBytes()
+            : NetgsmConfig::DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES;
     }
 
     private function load(): ?NetgsmWebhookSettings

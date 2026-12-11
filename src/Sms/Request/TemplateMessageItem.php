@@ -14,6 +14,9 @@ final readonly class TemplateMessageItem
 {
     public string $recipient;
 
+    /** @var array<int|string, string> */
+    public array $params;
+
     /**
      * @param int                                      $templateId         Netgsm template ID from `GET /templates`
      * @param string                                   $recipient          Recipient phone number
@@ -23,17 +26,27 @@ final readonly class TemplateMessageItem
     public function __construct(
         public int $templateId,
         string $recipient,
-        public array $params = [],
+        array $params = [],
         public bool $normalizeRecipient = true,
     ) {
         if ($templateId < 1) {
             throw new ConfigurationException('Netgsm templateId must be a positive integer.');
         }
 
-        foreach (array_keys($params) as $key) {
-            if (trim((string) $key) === '') {
+        $normalizedParams = [];
+        foreach ($params as $key => $val) {
+            $trimmedKey = is_int($key) ? $key : trim((string) $key);
+            if ($trimmedKey === '') {
                 throw new ConfigurationException('TemplateMessageItem params keys cannot be empty.');
             }
+            /* @phpstan-ignore function.alreadyNarrowedType */
+            if (!is_scalar($val)) {
+                throw new ConfigurationException('TemplateMessageItem params values must be scalar (string, int, float, or bool).');
+            }
+            if (is_float($val) && !is_finite($val)) {
+                throw new ConfigurationException('TemplateMessageItem params cannot contain non-finite float values (INF or NAN).');
+            }
+            $normalizedParams[$trimmedKey] = is_bool($val) ? ($val ? 'true' : 'false') : (string) $val;
         }
 
         if ($normalizeRecipient) {
@@ -45,6 +58,8 @@ final readonly class TemplateMessageItem
             }
             $this->recipient = $trimmedRecipient;
         }
+
+        $this->params = $normalizedParams;
     }
 
     /**
@@ -58,11 +73,7 @@ final readonly class TemplateMessageItem
         ];
 
         if ($this->params !== []) {
-            $normalizedParams = [];
-            foreach ($this->params as $key => $value) {
-                $normalizedParams[$key] = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
-            }
-            $data['params'] = array_is_list($normalizedParams) ? (object) $normalizedParams : $normalizedParams;
+            $data['params'] = array_is_list($this->params) ? (object) $this->params : $this->params;
         }
 
         return $data;

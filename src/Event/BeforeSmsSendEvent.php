@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Event;
 
+use LiveUX\NetgsmBundle\Util\VarDumperRedactor;
 use Symfony\Contracts\EventDispatcher\Event;
 
 /**
@@ -25,6 +26,7 @@ final class BeforeSmsSendEvent extends Event
         public readonly object $request,
         private array $payload,
     ) {
+        VarDumperRedactor::register();
     }
 
     /**
@@ -41,5 +43,24 @@ final class BeforeSmsSendEvent extends Event
     public function setPayload(array $payload): void
     {
         $this->payload = $payload;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        $safePayload = $this->payload;
+        if ($this->operation === 'send_otp' && array_key_exists('text', $safePayload)) {
+            $safePayload['text'] = '[REDACTED OTP]';
+        }
+
+        return [
+            'account' => $this->account,
+            'sandbox' => $this->sandbox,
+            'operation' => $this->operation,
+            'request' => $this->request,
+            'payload' => $safePayload,
+        ];
     }
 }

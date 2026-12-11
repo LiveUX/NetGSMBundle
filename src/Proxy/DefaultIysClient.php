@@ -16,6 +16,7 @@ use LiveUX\NetgsmBundle\Iys\Response\SaveConsentsResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SaveIysWebhookResponse;
 use LiveUX\NetgsmBundle\Iys\Response\SearchConsentsResponse;
 use LiveUX\NetgsmBundle\NetgsmManagerInterface;
+use SensitiveParameter;
 
 /**
  * Dynamic default-account proxy for {@see IysClientInterface}.
@@ -60,6 +61,7 @@ final readonly class DefaultIysClient implements IysClientInterface
     }
 
     public function saveWebhook(
+        #[SensitiveParameter]
         SaveIysWebhookRequest|string $request,
         ?int $brandCode = null,
         ?IysPath $path = null,

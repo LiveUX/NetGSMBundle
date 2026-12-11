@@ -6,7 +6,6 @@ namespace LiveUX\NetgsmBundle\Iys\Request;
 
 use DateTimeImmutable;
 use DateTimeInterface;
-use DateTimeZone;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Iys\Enum\ConsentSource;
 use LiveUX\NetgsmBundle\Iys\Enum\ConsentStatus;
@@ -50,12 +49,13 @@ final readonly class ConsentRecord
 
         $normalizedRetailerAccess = null;
         if ($retailerAccess !== null) {
-            $normalizedRetailerAccess = array_values($retailerAccess);
-            if ($normalizedRetailerAccess === []) {
+            if ($retailerAccess === []) {
                 throw new ConfigurationException('ConsentRecord retailerAccess cannot be an empty array when specified.');
             }
+            $normalizedRetailerAccess = array_is_list($retailerAccess) ? $retailerAccess : array_values($retailerAccess);
             foreach ($normalizedRetailerAccess as $code) {
-                if ($code < 0) {
+                /* @phpstan-ignore function.alreadyNarrowedType */
+                if (!is_int($code) || $code < 0) {
                     throw new ConfigurationException('ConsentRecord retailerAccess must contain only non-negative integers.');
                 }
             }
@@ -68,8 +68,7 @@ final readonly class ConsentRecord
             if ($trimmedDate === '') {
                 throw new ConfigurationException('ConsentRecord consentDate cannot be empty.');
             }
-            $tz = new DateTimeZone(DateTimeFormatter::TURKEY_TIMEZONE);
-            $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $trimmedDate, $tz);
+            $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $trimmedDate, DateTimeFormatter::turkeyTimeZone());
             $errors = DateTimeImmutable::getLastErrors();
             if (!$parsed instanceof DateTimeImmutable || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) {
                 throw new ConfigurationException(sprintf('ConsentRecord consentDate "%s" must match "Y-m-d H:i:s" format.', $consentDate));
@@ -87,7 +86,7 @@ final readonly class ConsentRecord
     public function toArray(): array
     {
         $dateString = $this->consentDate instanceof DateTimeInterface
-            ? DateTimeFormatter::formatTurkey($this->consentDate, 'Y-m-d H:i:s')
+            ? $this->consentDate->format('Y-m-d H:i:s')
             : $this->consentDate;
 
         $data = [

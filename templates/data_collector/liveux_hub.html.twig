@@ -102,6 +102,15 @@
     {% endif %}
 
     {% set requested_tab = request is defined and request ? request.query.get('liveux_tab') : null %}
+    {% set effective_tab = null %}
+    {% for item in active_panels %}
+        {% if requested_tab is not null and item.panel.id == requested_tab %}
+            {% set effective_tab = requested_tab %}
+        {% endif %}
+    {% endfor %}
+    {% if effective_tab is null and active_panels is not empty %}
+        {% set effective_tab = active_panels[0].panel.id %}
+    {% endif %}
 
     <h2>LiveUX Ecosystem ({{ active_panels|length }} {{ active_panels|length == 1 ? 'bundle' : 'bundles' }})</h2>
 
@@ -112,7 +121,7 @@
     {% else %}
         <div class="sf-tabs">
             {% for item in active_panels %}
-                <div class="tab {{ requested_tab == item.panel.id ? 'active' : '' }}">
+                <div class="tab {{ effective_tab == item.panel.id ? 'active' : '' }}">
                     <h3 class="tab-title">
                         {{ item.summary.label }}
                         {% if item.summary.badge is not null %}

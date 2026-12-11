@@ -22,7 +22,7 @@ final readonly class DefaultSenderResponse
         $senderData = $data['sender'] ?? null;
 
         return new self(
-            sender: is_array($senderData) && $senderData !== [] && !array_is_list($senderData)
+            sender: is_array($senderData) && !array_is_list($senderData)
                 ? SenderEntry::fromArray($senderData)
                 : null,
         );

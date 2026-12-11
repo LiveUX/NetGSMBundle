@@ -115,7 +115,7 @@ final class SendSmsCommand extends Command
                     'OTP SMS accepted [%s/%s] — jobId: %s',
                     $account->name,
                     $account->sandbox ? 'SANDBOX' : 'LIVE',
-                    $otpResponse->jobId,
+                    CliOptionParser::sanitizeOutput($otpResponse->jobId, ''),
                 ));
 
                 return Command::SUCCESS;
@@ -161,7 +161,7 @@ final class SendSmsCommand extends Command
             'SMS processed [%s/%s] — jobId: %s, status: %s, accepted: %d, rejected: %d',
             $accountName,
             $sandbox ? 'SANDBOX' : 'LIVE',
-            $response->jobId,
+            CliOptionParser::sanitizeOutput($response->jobId, ''),
             $response->status->value,
             $response->accepted,
             $response->rejected,
@@ -178,8 +178,8 @@ final class SendSmsCommand extends Command
         foreach ($response->rejectedItems as $item) {
             $reasonLabel = $item->reason !== null
                 ? $item->reason->value
-                : ($item->rawReason !== '' ? $item->rawReason : '—');
-            $rows[] = [(string) $item->index, $item->recipient ?? '—', $reasonLabel];
+                : ($item->rawReason !== '' ? CliOptionParser::sanitizeOutput($item->rawReason) : '—');
+            $rows[] = [(string) $item->index, CliOptionParser::sanitizeOutput($item->recipient), $reasonLabel];
         }
         if ($rows !== []) {
             $io->table(['Index', 'Recipient', 'Rejection Reason'], $rows);

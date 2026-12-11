@@ -39,6 +39,7 @@ use LiveUX\NetgsmBundle\Sms\Response\StatsResponse;
 use LiveUX\NetgsmBundle\Sms\Response\TemplateListResponse;
 use LiveUX\NetgsmBundle\Sms\Response\WebhookResponse;
 use LiveUX\NetgsmBundle\Sms\SmsClientInterface;
+use SensitiveParameter;
 
 /**
  * Dynamic default-account proxy for {@see SmsClientInterface}.
@@ -98,6 +99,7 @@ final readonly class DefaultSmsClient implements SmsClientInterface
 
     public function sendOtpText(
         string $recipient,
+        #[SensitiveParameter]
         string $text,
         ?string $sender = null,
         ?bool $enterprise = null,
@@ -178,8 +180,12 @@ final readonly class DefaultSmsClient implements SmsClientInterface
         return $this->manager->sms()->removeFromBlacklist($numbers);
     }
 
-    public function registerReportWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse
-    {
+    public function registerReportWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse {
         return $this->manager->sms()->registerReportWebhook($request, $headers);
     }
 
@@ -188,8 +194,12 @@ final readonly class DefaultSmsClient implements SmsClientInterface
         $this->manager->sms()->deleteReportWebhook();
     }
 
-    public function registerInboxWebhook(WebhookRegistrationRequest|string $request, ?string $headers = null): WebhookResponse
-    {
+    public function registerInboxWebhook(
+        #[SensitiveParameter]
+        WebhookRegistrationRequest|string $request,
+        #[SensitiveParameter]
+        ?string $headers = null,
+    ): WebhookResponse {
         return $this->manager->sms()->registerInboxWebhook($request, $headers);
     }
 

@@ -8,6 +8,7 @@ use LiveUX\NetgsmBundle\Config\AccountConfigProviderInterface;
 use LiveUX\NetgsmBundle\Exception\NetgsmExceptionInterface;
 use LiveUX\NetgsmBundle\NetgsmManagerInterface;
 use LiveUX\NetgsmBundle\Sms\Request\ReportQuery;
+use LiveUX\NetgsmBundle\Sms\Response\ReportResponse;
 use LiveUX\NetgsmBundle\Sms\SmsClientInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -79,36 +80,42 @@ final class ReportCommand extends Command
             }
 
             $response = $client->getReports(new ReportQuery($jobIds, $startAt, $stopAt, $page));
-            $io->title(sprintf('Netgsm Delivery Reports — %s (page %d, %d row(s))', $account->name, $response->page, $response->count));
 
-            if ($response->reports === []) {
-                $io->info('No delivery report rows found.');
-
-                return Command::SUCCESS;
-            }
-
-            $rows = [];
-            foreach ($response->reports as $row) {
-                $rows[] = [
-                    $row->jobId ?? '—',
-                    $row->number ?? '—',
-                    $row->status !== null ? $row->status->value : '—',
-                    $row->operator !== null ? $row->operator->value : '—',
-                    $row->messageLength !== null ? (string) $row->messageLength : '—',
-                    $row->deliveredAt !== null ? $row->deliveredAt->format('Y-m-d H:i:s P') : '—',
-                    $row->failReason !== null ? $row->failReason->value : '—',
-                    $row->referenceId ?? '—',
-                ];
-            }
-
-            $io->table(['Job ID', 'Number', 'Status', 'Operator', 'Parts', 'Delivered At', 'Fail Reason', 'Reference'], $rows);
-
-            return Command::SUCCESS;
+            return $this->renderReports($io, $account->name, $response);
         } catch (NetgsmExceptionInterface $e) {
             $io->error($e->getMessage());
 
             return Command::FAILURE;
         }
+    }
+
+    private function renderReports(SymfonyStyle $io, string $accountName, ReportResponse $response): int
+    {
+        $io->title(sprintf('Netgsm Delivery Reports — %s (page %d, %d row(s))', $accountName, $response->page, $response->count));
+
+        if ($response->reports === []) {
+            $io->info('No delivery report rows found.');
+
+            return Command::SUCCESS;
+        }
+
+        $rows = [];
+        foreach ($response->reports as $row) {
+            $rows[] = [
+                CliOptionParser::sanitizeOutput($row->jobId),
+                CliOptionParser::sanitizeOutput($row->number),
+                $row->status !== null ? $row->status->value : '—',
+                $row->operator !== null ? $row->operator->value : '—',
+                $row->messageLength !== null ? (string) $row->messageLength : '—',
+                $row->deliveredAt !== null ? $row->deliveredAt->format('Y-m-d H:i:s P') : '—',
+                $row->failReason !== null ? $row->failReason->value : '—',
+                CliOptionParser::sanitizeOutput($row->referenceId),
+            ];
+        }
+
+        $io->table(['Job ID', 'Number', 'Status', 'Operator', 'Parts', 'Delivered At', 'Fail Reason', 'Reference'], $rows);
+
+        return Command::SUCCESS;
     }
 
     /**
@@ -123,7 +130,13 @@ final class ReportCommand extends Command
         }
 
         $stats = $client->getStats($jobIds[0], $month);
-        $io->title(sprintf('Netgsm Job Stats — %s (%s)', $stats->jobId, $stats->month));
+        $io->title(sprintf('Netgsm Job Stats — %s (%s)', CliOptionParser::sanitizeOutput($stats->jobId, ''), CliOptionParser::sanitizeOutput($stats->month, '')));
+
+        if ($stats->stats === []) {
+            $io->info('No job statistics rows found.');
+
+            return Command::SUCCESS;
+        }
 
         $rows = [];
         foreach ($stats->stats as $entry) {
@@ -133,7 +146,7 @@ final class ReportCommand extends Command
                 $entry->messageCount !== null ? (string) $entry->messageCount : '—',
                 $entry->totalParts !== null ? (string) $entry->totalParts : '—',
                 $entry->domestic ? 'Domestic' : 'International',
-                $entry->chargeDescription ?? $entry->charging ?? '—',
+                CliOptionParser::sanitizeOutput($entry->chargeDescription ?? $entry->charging),
             ];
         }
 

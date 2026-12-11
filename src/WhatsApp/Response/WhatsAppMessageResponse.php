@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace LiveUX\NetgsmBundle\WhatsApp\Response;
 
 use DateTimeImmutable;
-use DateTimeZone;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\WhatsApp\Enum\WhatsAppMessageStatus;
@@ -57,20 +56,20 @@ final readonly class WhatsAppMessageResponse
         $rawText = $textBlock['message'] ?? $textBlock['body'] ?? (is_string($data['text'] ?? null) ? $data['text'] : null);
 
         return new self(
-            id: self::extractMessageId($data),
-            to: self::nullableString($data['to'] ?? null),
-            from: self::nullableString($data['from'] ?? null),
-            fromUserId: self::nullableString($data['from_user_id'] ?? null),
-            toUserId: self::nullableString($data['to_user_id'] ?? null),
-            profileName: self::nullableString($data['profile_name'] ?? null),
-            username: self::nullableString($data['username'] ?? null),
+            id: self::extractMessageIdFromData($data),
+            to: PayloadCaster::toNullableString($data['to'] ?? null),
+            from: PayloadCaster::toNullableString($data['from'] ?? null),
+            fromUserId: PayloadCaster::toNullableString($data['from_user_id'] ?? null),
+            toUserId: PayloadCaster::toNullableString($data['to_user_id'] ?? null),
+            profileName: PayloadCaster::toNullableString($data['profile_name'] ?? null),
+            username: PayloadCaster::toNullableString($data['username'] ?? null),
             status: is_string($data['status'] ?? null) ? WhatsAppMessageStatus::tryFrom(strtolower(trim($data['status']))) : null,
-            component: self::nullableString($data['component'] ?? null),
-            textMessage: self::nullableString($rawText),
-            createdAtRaw: self::nullableString($data['created_at'] ?? null),
+            component: PayloadCaster::toNullableString($data['component'] ?? null),
+            textMessage: PayloadCaster::toNullableString($rawText),
+            createdAtRaw: PayloadCaster::toNullableString($data['created_at'] ?? null),
             rawData: $data,
-            updatedAtRaw: self::nullableString($data['updated_at'] ?? null),
-            viewAtRaw: self::nullableString($data['view_at'] ?? null),
+            updatedAtRaw: PayloadCaster::toNullableString($data['updated_at'] ?? null),
+            viewAtRaw: PayloadCaster::toNullableString($data['view_at'] ?? null),
         );
     }
 
@@ -99,22 +98,24 @@ final readonly class WhatsAppMessageResponse
     }
 
     /**
+     * Extracts a WhatsApp message ID across direct, Meta Graph `messages[0].id`, and nested `data.messages[0].id` envelopes.
+     *
      * @param array<string, mixed> $data
      */
-    private static function extractMessageId(array $data): ?string
+    public static function extractMessageIdFromData(array $data): ?string
     {
-        $direct = self::nullableString($data['id'] ?? null);
+        $direct = PayloadCaster::toNullableString($data['id'] ?? null, trim: true);
         if ($direct !== null) {
             return $direct;
         }
-        if (isset($data['messages'][0]['id'])) {
-            $nested = self::nullableString($data['messages'][0]['id']);
+        if (is_array($data['messages'] ?? null) && is_array($data['messages'][0] ?? null)) {
+            $nested = PayloadCaster::toNullableString($data['messages'][0]['id'] ?? null, trim: true);
             if ($nested !== null) {
                 return $nested;
             }
         }
-        if (isset($data['data']['messages'][0]['id'])) {
-            return self::nullableString($data['data']['messages'][0]['id']);
+        if (is_array($data['data'] ?? null) && is_array($data['data']['messages'] ?? null) && is_array($data['data']['messages'][0] ?? null)) {
+            return PayloadCaster::toNullableString($data['data']['messages'][0]['id'] ?? null, trim: true);
         }
 
         return null;
@@ -131,7 +132,7 @@ final readonly class WhatsAppMessageResponse
             return null;
         }
 
-        $tz = new DateTimeZone(DateTimeFormatter::TURKEY_TIMEZONE);
+        $tz = DateTimeFormatter::turkeyTimeZone();
         foreach (['!Y-d-m H:i:s', '!Y-m-d H:i:s'] as $format) {
             $parsed = DateTimeImmutable::createFromFormat($format, $trimmed, $tz);
             $errors = DateTimeImmutable::getLastErrors();
@@ -141,10 +142,5 @@ final readonly class WhatsAppMessageResponse
         }
 
         return null;
-    }
-
-    private static function nullableString(mixed $value): ?string
-    {
-        return PayloadCaster::toNullableString($value);
     }
 }

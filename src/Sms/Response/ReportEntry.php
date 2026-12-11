@@ -33,14 +33,18 @@ final readonly class ReportEntry
      */
     public static function fromArray(array $data): self
     {
+        $rawStatus = PayloadCaster::toTrimmedStringOrNull($data['status'] ?? null);
+        $rawOperator = PayloadCaster::toTrimmedStringOrNull($data['operator'] ?? null);
+        $rawFailReason = PayloadCaster::toTrimmedStringOrNull($data['failReason'] ?? null);
+
         return new self(
             jobId: PayloadCaster::toNullableString($data['jobId'] ?? null),
             number: PayloadCaster::toNullableString($data['number'] ?? null),
-            status: is_string($data['status'] ?? null) ? DeliveryStatus::tryFrom($data['status']) : null,
-            operator: is_string($data['operator'] ?? null) ? Operator::tryFrom($data['operator']) : null,
+            status: $rawStatus !== null ? DeliveryStatus::tryFrom($rawStatus) : null,
+            operator: $rawOperator !== null ? (Operator::tryFrom($rawOperator) ?? Operator::UNKNOWN) : null,
             messageLength: PayloadCaster::toNullableInt($data['messageLength'] ?? null),
             deliveredAt: DateTimeFormatter::parseNullableIso8601($data['deliveredAt'] ?? null),
-            failReason: is_string($data['failReason'] ?? null) ? FailReason::tryFrom($data['failReason']) : null,
+            failReason: $rawFailReason !== null ? (FailReason::tryFrom($rawFailReason) ?? FailReason::UNKNOWN) : null,
             referenceId: PayloadCaster::toNullableString($data['referenceId'] ?? null),
         );
     }

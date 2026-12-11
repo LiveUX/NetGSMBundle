@@ -25,7 +25,7 @@ final readonly class DeliveryReportWebhookPayload
         $entries = [];
         if (is_array($data['numbers'] ?? null)) {
             foreach ($data['numbers'] as $row) {
-                if (is_array($row)) {
+                if (is_array($row) && !array_is_list($row)) {
                     $entries[] = DeliveryReportWebhookEntry::fromArray($row);
                 }
             }

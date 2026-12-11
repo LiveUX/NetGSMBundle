@@ -18,6 +18,7 @@ use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageListResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateCreateResponse;
 use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppTemplateListResponse;
+use SensitiveParameter;
 
 /**
  * Full-featured client for all 18 Netgsm WhatsApp Business API v1 endpoints.
@@ -43,6 +44,7 @@ interface WhatsAppClientInterface
      */
     public function sendOtp(
         string $to,
+        #[SensitiveParameter]
         string $code,
         string $template = 'netgsm_verify_code',
         string $language = 'tr',
@@ -72,7 +74,10 @@ interface WhatsAppClientInterface
     /**
      * Sets or updates the 6-digit WhatsApp two-step verification PIN (`POST /twoStepVerification`).
      */
-    public function setTwoStepVerificationPin(string $pin): WhatsAppActionResponse;
+    public function setTwoStepVerificationPin(
+        #[SensitiveParameter]
+        string $pin,
+    ): WhatsAppActionResponse;
 
     /**
      * Queries paginated outbound and inbound conversation history (`POST /messages/list`).

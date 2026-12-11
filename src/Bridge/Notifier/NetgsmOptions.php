@@ -8,6 +8,8 @@ use DateTimeImmutable;
 use DateTimeInterface;
 use LiveUX\NetgsmBundle\Enum\IysFilter;
 use LiveUX\NetgsmBundle\Enum\SmsEncoding;
+use LiveUX\NetgsmBundle\Exception\ConfigurationException;
+use LiveUX\NetgsmBundle\Sms\Request\SendSmsRequest;
 use LiveUX\NetgsmBundle\Util\DateTimeFormatter;
 use Symfony\Component\Notifier\Message\MessageOptionsInterface;
 
@@ -35,8 +37,14 @@ final readonly class NetgsmOptions implements MessageOptionsInterface
         public ?string $partnerCode = null,
         public ?string $appName = null,
     ) {
+        SendSmsRequest::assertOptionalFieldLimits($partnerCode, $referenceId, $appName, 'NetgsmOptions');
+
         $this->startAt = $startAt !== null ? DateTimeImmutable::createFromInterface($startAt) : null;
         $this->stopAt = $stopAt !== null ? DateTimeImmutable::createFromInterface($stopAt) : null;
+
+        if ($this->startAt !== null && $this->stopAt !== null && $this->stopAt < $this->startAt) {
+            throw new ConfigurationException('NetgsmOptions stopAt cannot be earlier than startAt.');
+        }
     }
 
     /**

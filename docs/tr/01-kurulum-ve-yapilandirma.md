@@ -70,6 +70,10 @@ liveux_netgsm:
         enabled: false
         # Varsayılan olarak fail-closed çalışır: gizli başlık veya sorgu parametresi tanımlı değilse istekleri reddeder
         allow_unauthenticated: false
+        # Opsiyonel güvenilir kaynak IPv4/IPv6 veya CIDR listesi (boş bırakılırsa geçerli gizli anahtara sahip tüm IP'ler kabul edilir)
+        trusted_ips: []
+        # Kabul edilen azami webhook HTTP gövde boyutu (bayt, en az 1024, varsayılan 1 MB -> aşılırsa 413 döner)
+        max_payload_bytes: 1048576
         # Gelen webhook isteklerinde sabit zamanlı doğrulama ("Header-Adi: gizliDeger" veya "query:param=gizliDeger")
         report_header: '%env(default::NETGSM_WEBHOOK_REPORT_HEADER)%'
         inbox_header: '%env(default::NETGSM_WEBHOOK_INBOX_HEADER)%'

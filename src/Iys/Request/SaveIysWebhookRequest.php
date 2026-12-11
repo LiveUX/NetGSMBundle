@@ -7,33 +7,46 @@ namespace LiveUX\NetgsmBundle\Iys\Request;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
 use LiveUX\NetgsmBundle\Exception\ConfigurationException;
 use LiveUX\NetgsmBundle\Iys\Enum\IysPath;
+use LiveUX\NetgsmBundle\Util\SecretRedactor;
+use LiveUX\NetgsmBundle\Util\UrlValidator;
+use LiveUX\NetgsmBundle\Util\VarDumperRedactor;
+use SensitiveParameter;
 
 /**
  * Request payload for `POST /iys/v1/webhooks` (creates or updates the brand's IYS notification URL).
  */
 final readonly class SaveIysWebhookRequest
 {
-    private const int MAX_BRAND_CODE = 2147483647;
-
     public string $webhookUrl;
 
     public function __construct(
+        #[SensitiveParameter]
         string $webhookUrl,
         public ?int $brandCode = null,
         public ?IysPath $path = null,
         public ?string $requestId = null,
     ) {
-        $trimmedUrl = trim($webhookUrl);
-        $scheme = strtolower((string) parse_url($trimmedUrl, \PHP_URL_SCHEME));
-        if ($trimmedUrl === '' || filter_var($trimmedUrl, \FILTER_VALIDATE_URL) === false || !in_array($scheme, ['http', 'https'], true)) {
-            throw new ConfigurationException(sprintf('SaveIysWebhookRequest webhookUrl "%s" must be a valid http(s) URL.', $webhookUrl));
-        }
+        VarDumperRedactor::register();
+        $trimmedUrl = UrlValidator::assertPublicHttpUrl($webhookUrl, 'SaveIysWebhookRequest webhookUrl');
 
-        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE)) {
-            throw new ConfigurationException(sprintf('SaveIysWebhookRequest brandCode must be between 1 and %d.', self::MAX_BRAND_CODE));
+        if ($brandCode !== null && ($brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE)) {
+            throw new ConfigurationException(sprintf('SaveIysWebhookRequest brandCode must be between 1 and %d.', AccountConfig::MAX_IYS_BRAND_CODE));
         }
 
         $this->webhookUrl = $trimmedUrl;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'webhookUrl' => SecretRedactor::redactUrlQuery($this->webhookUrl),
+            'brandCode' => $this->brandCode,
+            'path' => $this->path,
+            'requestId' => $this->requestId,
+        ];
     }
 
     /**
@@ -44,8 +57,8 @@ final readonly class SaveIysWebhookRequest
     public function toArray(AccountConfig $account): array
     {
         $brandCode = $this->brandCode ?? $account->iysBrandCode;
-        if ($brandCode === null || $brandCode <= 0 || $brandCode > self::MAX_BRAND_CODE) {
-            throw new ConfigurationException(sprintf('IYS brandCode is required (1..%d) for POST /webhooks and account "%s" has no valid iys_brand_code configured.', self::MAX_BRAND_CODE, $account->name));
+        if ($brandCode === null || $brandCode <= 0 || $brandCode > AccountConfig::MAX_IYS_BRAND_CODE) {
+            throw new ConfigurationException(sprintf('IYS brandCode is required (1..%d) for POST /webhooks and account "%s" has no valid iys_brand_code configured.', AccountConfig::MAX_IYS_BRAND_CODE, $account->name));
         }
 
         $payload = [

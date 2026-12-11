@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Http;
 
+use Closure;
 use DateTimeImmutable;
 use JsonException;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
@@ -16,6 +17,7 @@ use LiveUX\NetgsmBundle\Exception\TransportException;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -32,9 +34,25 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
     ) {
     }
 
-    public function postXml(AccountConfig $account, string $api, string $path, string $xml): string
-    {
+    public function postXml(
+        AccountConfig $account,
+        string $api,
+        string $path,
+        #[SensitiveParameter]
+        string $xml,
+    ): string {
+        HttpTransportHelper::assertSafePath($path, $api);
         $this->assertAllowedAndCredentials($account, $api);
+
+        $extraSecrets = [];
+        if (stripos($xml, '<url') !== false && preg_match_all('/<url\b[^>]*>([^<]+)<\/url\s*>/i', $xml, $matches) > 0) {
+            foreach ($matches[1] as $rawUrl) {
+                $decodedUrl = html_entity_decode($rawUrl, \ENT_QUOTES | \ENT_XML1, 'UTF-8');
+                foreach (SecretRedactor::extractUrlSecrets($decodedUrl) as $urlSecret) {
+                    $extraSecrets[] = $urlSecret;
+                }
+            }
+        }
 
         return $this->send(
             account: $account,
@@ -43,11 +61,18 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
             query: [],
             headers: ['Content-Type' => 'application/xml; charset=utf-8'],
             body: $xml,
+            extraSecrets: $extraSecrets,
         );
     }
 
-    public function postJson(AccountConfig $account, string $api, string $path, array $payload): string
-    {
+    public function postJson(
+        AccountConfig $account,
+        string $api,
+        string $path,
+        #[SensitiveParameter]
+        array $payload,
+    ): string {
+        HttpTransportHelper::assertSafePath($path, $api);
         $this->assertAllowedAndCredentials($account, $api);
 
         try {
@@ -66,8 +91,14 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
         );
     }
 
-    public function postQuery(AccountConfig $account, string $api, string $path, array $query): string
-    {
+    public function postQuery(
+        AccountConfig $account,
+        string $api,
+        string $path,
+        #[SensitiveParameter]
+        array $query,
+    ): string {
+        HttpTransportHelper::assertSafePath($path, $api);
         $this->assertAllowedAndCredentials($account, $api);
 
         return $this->send(
@@ -80,32 +111,49 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
         );
     }
 
-    public function postMultipart(AccountConfig $account, string $api, string $path, array $fields, array $files = []): string
-    {
+    public function postMultipart(
+        AccountConfig $account,
+        string $api,
+        string $path,
+        #[SensitiveParameter]
+        array $fields,
+        array $files = [],
+    ): string {
+        HttpTransportHelper::assertSafePath($path, $api);
         $this->assertAllowedAndCredentials($account, $api);
-        $multipart = MultipartBodyBuilder::build($fields, $files);
+        $multipart = MultipartBodyBuilder::buildStreamable($fields, $files);
 
-        return $this->send(
-            account: $account,
-            api: $api,
-            path: $path,
-            query: [],
-            headers: ['Content-Type' => $multipart['contentType']],
-            body: $multipart['body'],
-        );
+        try {
+            return $this->send(
+                account: $account,
+                api: $api,
+                path: $path,
+                query: [],
+                headers: ['Content-Type' => $multipart['contentType']],
+                body: $multipart['body'],
+            );
+        } finally {
+            ($multipart['close'])();
+        }
     }
 
     /**
-     * @param array<string, string|int> $query
-     * @param array<string, string>     $headers
+     * @param array<string, string|int>       $query
+     * @param array<string, string>           $headers
+     * @param string|Closure(int):string|null $body
+     * @param list<string>                    $extraSecrets
      */
     private function send(
         AccountConfig $account,
         string $api,
         string $path,
+        #[SensitiveParameter]
         array $query,
         array $headers,
-        ?string $body,
+        #[SensitiveParameter]
+        string|Closure|null $body,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
     ): string {
         $url = rtrim($account->getEffectiveLegacyBaseUrl(), '/') . '/' . ltrim($path, '/');
         if ($query !== []) {
@@ -114,36 +162,57 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
 
         $options = [
             'headers' => $headers,
+            'buffer' => false,
+            'max_redirects' => 0,
             'timeout' => $account->timeout,
+            'max_duration' => HttpTransportHelper::defaultMaxDuration($account->timeout),
         ];
         if ($body !== null) {
             $options['body'] = $body;
         }
 
-        $startedAt = microtime(true);
-        $now = $this->now();
+        $telemetryEnabled = HttpTransportHelper::isTelemetryEnabled($this->recorder);
+        $startedAt = $telemetryEnabled ? microtime(true) : 0.0;
+        $now = $telemetryEnabled ? HttpTransportHelper::now($this->clock) : null;
 
         try {
             $response = $this->httpClient->request('POST', $url, $options);
             $statusCode = $response->getStatusCode();
-            $responseHeaders = $response->getHeaders(false);
-            $content = $response->getContent(false);
+            $responseHeaders = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300)
+                ? $response->getHeaders(false)
+                : [];
+            $content = HttpTransportHelper::readBoundedResponse(
+                $this->httpClient,
+                $response,
+                $account->timeout,
+                HttpTransportHelper::MAX_API_RESPONSE_BYTES,
+                $api,
+                'POST',
+                $path,
+            );
         } catch (TransportExceptionInterface $e) {
-            $durationMs = (microtime(true) - $startedAt) * 1000.0;
-            $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account);
-            $this->recordTelemetry($account, $api, $path, 0, $durationMs, $now, false, 'TRANSPORT_ERROR', $safeMessage, null);
+            $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
+            if ($telemetryEnabled) {
+                $durationMs = (microtime(true) - $startedAt) * 1000.0;
+                $this->recordTelemetry($account, $api, $path, 0, $durationMs, $now ?? HttpTransportHelper::now($this->clock), false, 'TRANSPORT_ERROR', $safeMessage, null);
+            }
             // Omit raw $previous when any secret was scrubbed or sensitive query parameters were sent.
             $safePrevious = ($query === [] && $safeMessage === $e->getMessage()) ? $e : null;
 
             throw new TransportException(sprintf('Netgsm %s API transport error on POST %s: %s', $api, $path, $safeMessage), 0, $safePrevious);
         }
 
-        $durationMs = (microtime(true) - $startedAt) * 1000.0;
-        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $now);
         $successful = $statusCode >= 200 && $statusCode < 300;
+        if ($successful && !$telemetryEnabled) {
+            return $content;
+        }
+
+        $now ??= HttpTransportHelper::now($this->clock);
+        $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
+        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $now);
 
         if (!$successful) {
-            $excerpt = $this->truncateExcerpt(SecretRedactor::scrubText(trim($content), $account));
+            $excerpt = SecretRedactor::scrubExcerpt($content, $account, 250, $extraSecrets);
             $this->recordTelemetry($account, $api, $path, $statusCode, $durationMs, $now, false, (string) $statusCode, $excerpt, $rateLimit);
             $this->logger?->warning('Netgsm legacy API returned non-2xx HTTP status.', [
                 'account' => $account->name,
@@ -201,15 +270,6 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
         return new ApiException($message, $statusCode, null, (string) $statusCode, $excerpt !== '' ? $excerpt : $message, null, null, [], [], false, $rateLimit?->retryAfterSeconds, $rateLimit);
     }
 
-    private function truncateExcerpt(string $text): string
-    {
-        if (mb_strlen($text, 'UTF-8') <= 250) {
-            return $text;
-        }
-
-        return mb_substr($text, 0, 250, 'UTF-8') . '…';
-    }
-
     private function recordTelemetry(
         AccountConfig $account,
         string $api,
@@ -242,10 +302,5 @@ final readonly class LegacyHttpClient implements LegacyHttpClientInterface
             errorMessage: $errorMessage,
             rateLimit: $rateLimit,
         ));
-    }
-
-    private function now(): DateTimeImmutable
-    {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
     }
 }

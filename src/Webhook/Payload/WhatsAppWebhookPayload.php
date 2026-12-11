@@ -19,8 +19,6 @@ final readonly class WhatsAppWebhookPayload
     public const string KIND_STATUS = 'status';
     public const string KIND_INBOUND = 'inbound';
 
-    private const int MAX_UNIX_TIMESTAMP = 253402300799; // 9999-12-31T23:59:59Z
-
     /** @var list<string> */
     private const array INBOUND_PAYLOAD_KEYS = [
         'type',
@@ -166,7 +164,8 @@ final readonly class WhatsAppWebhookPayload
     private static function parseTimestamp(mixed $raw): ?DateTimeImmutable
     {
         $ts = PayloadCaster::toNullableInt($raw);
-        if ($ts === null || $ts < 0 || $ts > self::MAX_UNIX_TIMESTAMP) {
+        $maxUnixTimestamp = \PHP_INT_SIZE >= 8 ? 253402300799 : \PHP_INT_MAX;
+        if ($ts === null || $ts < 0 || $ts > $maxUnixTimestamp) {
             return null;
         }
 

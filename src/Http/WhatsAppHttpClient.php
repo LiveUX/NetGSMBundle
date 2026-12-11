@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\NetgsmBundle\Http;
 
+use Closure;
 use DateTimeImmutable;
 use JsonException;
 use LiveUX\NetgsmBundle\Config\AccountConfig;
@@ -19,8 +20,10 @@ use LiveUX\NetgsmBundle\Exception\TransportException;
 use LiveUX\NetgsmBundle\Exception\ValidationException;
 use LiveUX\NetgsmBundle\Util\PayloadCaster;
 use LiveUX\NetgsmBundle\Util\SecretRedactor;
+use LiveUX\NetgsmBundle\WhatsApp\Response\WhatsAppMessageResponse;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -41,13 +44,18 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
         AccountConfig $account,
         string $method,
         string $path,
+        #[SensitiveParameter]
         ?array $body = null,
     ): array {
+        HttpTransportHelper::assertSafePath($path, 'WhatsApp');
         $this->assertAllowedAndCredentials($account);
         $headers = ['Accept' => 'application/json'];
         $rawBody = null;
+        $extraSecrets = [];
 
         if ($body !== null) {
+            $extraSecrets = $this->collectBodySecrets($body);
+
             $headers['Content-Type'] = 'application/json';
             try {
                 $rawBody = json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
@@ -56,32 +64,40 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
             }
         }
 
-        return $this->execute($account, strtoupper($method), $path, $headers, $rawBody);
+        return $this->execute($account, strtoupper($method), $path, $headers, $rawBody, $extraSecrets);
     }
 
     public function requestMultipart(
         AccountConfig $account,
         string $path,
+        #[SensitiveParameter]
         array $fields,
         array $files,
     ): array {
+        HttpTransportHelper::assertSafePath($path, 'WhatsApp');
         $this->assertAllowedAndCredentials($account);
-        $multipart = MultipartBodyBuilder::build($fields, $files);
+        $multipart = MultipartBodyBuilder::buildStreamable($fields, $files);
 
-        return $this->execute(
-            $account,
-            'POST',
-            $path,
-            [
-                'Accept' => 'application/json',
-                'Content-Type' => $multipart['contentType'],
-            ],
-            $multipart['body'],
-        );
+        try {
+            return $this->execute(
+                $account,
+                'POST',
+                $path,
+                [
+                    'Accept' => 'application/json',
+                    'Content-Type' => $multipart['contentType'],
+                ],
+                $multipart['body'],
+            );
+        } finally {
+            ($multipart['close'])();
+        }
     }
 
     /**
-     * @param array<string, string> $headers
+     * @param array<string, string>           $headers
+     * @param string|Closure(int):string|null $rawBody
+     * @param list<string>                    $extraSecrets
      *
      * @return array<string, mixed>
      */
@@ -90,76 +106,167 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
         string $method,
         string $path,
         array $headers,
-        ?string $rawBody,
+        #[SensitiveParameter]
+        string|Closure|null $rawBody,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
     ): array {
         $url = rtrim($account->getEffectiveWhatsAppBaseUrl(), '/') . '/' . ltrim($path, '/');
         $options = [
             'auth_basic' => [(string) $account->username, (string) $account->password],
             'headers' => $headers,
+            'buffer' => false,
+            'max_redirects' => 0,
             'timeout' => $account->timeout,
+            'max_duration' => HttpTransportHelper::defaultMaxDuration($account->timeout),
         ];
         if ($rawBody !== null) {
             $options['body'] = $rawBody;
         }
 
-        $startedAt = microtime(true);
-        $now = $this->now();
+        $telemetryEnabled = HttpTransportHelper::isTelemetryEnabled($this->recorder);
+        $startedAt = $telemetryEnabled ? microtime(true) : 0.0;
+        $now = $telemetryEnabled ? HttpTransportHelper::now($this->clock) : null;
 
         try {
             $response = $this->httpClient->request($method, $url, $options);
             $statusCode = $response->getStatusCode();
-            $responseHeaders = $response->getHeaders(false);
-            $content = $response->getContent(false);
+            $responseHeaders = ($telemetryEnabled || $statusCode < 200 || $statusCode >= 300)
+                ? $response->getHeaders(false)
+                : [];
+            $content = HttpTransportHelper::readBoundedResponse(
+                $this->httpClient,
+                $response,
+                $account->timeout,
+                HttpTransportHelper::MAX_API_RESPONSE_BYTES,
+                'WhatsApp',
+                $method,
+                $path,
+            );
         } catch (TransportExceptionInterface $e) {
-            $durationMs = (microtime(true) - $startedAt) * 1000.0;
-            $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account);
-            $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
-            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now, false, null, 'TRANSPORT_ERROR', $safeMessage, null);
-
-            throw new TransportException(sprintf('Netgsm WhatsApp API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+            $this->handleTransportException($account, $method, $path, $startedAt, $now, $telemetryEnabled, $extraSecrets, $e);
         }
 
-        $durationMs = (microtime(true) - $startedAt) * 1000.0;
-        $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $now);
+        $decoded = $this->decodeResponseOrRecordFailure($account, $content, $statusCode, $method, $path, $startedAt, $now, $telemetryEnabled, $responseHeaders, $extraSecrets);
+        $envelopeFailed = $this->isEnvelopeFailure($decoded);
+        if ($statusCode >= 200 && $statusCode < 300 && !$envelopeFailed && !$telemetryEnabled) {
+            return $decoded;
+        }
+
+        $resolvedHeaders = $responseHeaders !== [] ? $responseHeaders : $response->getHeaders(false);
+        $resolvedNow = $now ?? HttpTransportHelper::now($this->clock);
+        $durationMs = $telemetryEnabled ? (microtime(true) - $startedAt) * 1000.0 : 0.0;
+        $rateLimit = RateLimitInfo::fromResponseHeaders($resolvedHeaders, $resolvedNow);
+
+        if ($statusCode < 200 || $statusCode >= 300 || $envelopeFailed) {
+            $this->handleErrorResponse($account, $method, $path, $statusCode, $durationMs, $resolvedNow, $decoded, $rateLimit, $extraSecrets);
+        }
+
+        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $resolvedNow, true, $this->extractMessageId($decoded), null, null, $rateLimit);
+
+        return $decoded;
+    }
+
+    /**
+     * @param list<string> $extraSecrets
+     */
+    private function handleTransportException(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        float $startedAt,
+        ?DateTimeImmutable $now,
+        bool $telemetryEnabled,
+        #[SensitiveParameter]
+        array $extraSecrets,
+        TransportExceptionInterface $e,
+    ): never {
+        $safeMessage = SecretRedactor::scrubText($e->getMessage(), $account, $extraSecrets);
+        $safePrevious = $safeMessage === $e->getMessage() ? $e : null;
+        if ($telemetryEnabled) {
+            $durationMs = (microtime(true) - $startedAt) * 1000.0;
+            $this->recordTelemetry($account, $method, $path, 0, $durationMs, $now ?? HttpTransportHelper::now($this->clock), false, null, 'TRANSPORT_ERROR', $safeMessage, null);
+        }
+
+        throw new TransportException(sprintf('Netgsm WhatsApp API transport error on %s %s: %s', $method, $path, $safeMessage), 0, $safePrevious);
+    }
+
+    /**
+     * @param array<array<string>> $responseHeaders
+     * @param list<string>         $extraSecrets
+     *
+     * @return array<string, mixed>
+     */
+    private function decodeResponseOrRecordFailure(
+        AccountConfig $account,
+        #[SensitiveParameter]
+        string $content,
+        int $statusCode,
+        string $method,
+        string $path,
+        float $startedAt,
+        ?DateTimeImmutable $now,
+        bool $telemetryEnabled,
+        array $responseHeaders,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): array {
         try {
-            $decoded = $this->decodeJson($account, $content, $statusCode, $method, $path);
+            /** @var array<string, mixed> $decoded */
+            $decoded = HttpTransportHelper::decodeJsonBody($content, $statusCode, $method, $path, 'WhatsApp', 'message', $account, $extraSecrets, allowEmpty2xx: true);
+
+            return $decoded;
         } catch (TransportException $e) {
-            $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, false, null, 'INVALID_JSON', $e->getMessage(), $rateLimit);
+            if ($telemetryEnabled) {
+                $durationMs = (microtime(true) - $startedAt) * 1000.0;
+                $resolvedNow = $now ?? HttpTransportHelper::now($this->clock);
+                $rateLimit = RateLimitInfo::fromResponseHeaders($responseHeaders, $resolvedNow);
+                $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $resolvedNow, false, null, 'INVALID_JSON', $e->getMessage(), $rateLimit);
+            }
 
             throw $e;
         }
-        $envelopeFailed = $this->isEnvelopeFailure($decoded);
+    }
 
-        if ($statusCode < 200 || $statusCode >= 300 || $envelopeFailed) {
-            $exception = $this->createException($account, $statusCode, $decoded, $rateLimit);
-            $this->recordTelemetry(
-                $account,
-                $method,
-                $path,
-                $statusCode,
-                $durationMs,
-                $now,
-                false,
-                null,
-                $exception->rawErrorCode ?? (string) $statusCode,
-                $exception->getMessage(),
-                $rateLimit,
-            );
-            $this->logger?->warning('Netgsm WhatsApp API returned an error response.', [
-                'account' => $account->name,
-                'method' => $method,
-                'path' => $path,
-                'status' => $statusCode,
-                'code' => $exception->rawErrorCode,
-            ]);
+    /**
+     * @param array<array-key, mixed> $decoded
+     * @param list<string>            $extraSecrets
+     */
+    private function handleErrorResponse(
+        AccountConfig $account,
+        string $method,
+        string $path,
+        int $statusCode,
+        float $durationMs,
+        DateTimeImmutable $now,
+        array $decoded,
+        ?RateLimitInfo $rateLimit,
+        #[SensitiveParameter]
+        array $extraSecrets,
+    ): never {
+        $exception = $this->createException($account, $statusCode, $decoded, $rateLimit, $extraSecrets);
+        $this->recordTelemetry(
+            $account,
+            $method,
+            $path,
+            $statusCode,
+            $durationMs,
+            $now,
+            false,
+            null,
+            $exception->rawErrorCode ?? (string) $statusCode,
+            $exception->getMessage(),
+            $rateLimit,
+        );
+        $this->logger?->warning('Netgsm WhatsApp API returned an error response.', [
+            'account' => $account->name,
+            'method' => $method,
+            'path' => $path,
+            'status' => $statusCode,
+            'code' => SecretRedactor::sanitizeLogScalar($exception->rawErrorCode),
+        ]);
 
-            throw $exception;
-        }
-
-        $messageId = $this->extractMessageId($decoded);
-        $this->recordTelemetry($account, $method, $path, $statusCode, $durationMs, $now, true, $messageId, null, null, $rateLimit);
-
-        return $decoded;
+        throw $exception;
     }
 
     private function assertAllowedAndCredentials(AccountConfig $account): void
@@ -174,84 +281,84 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
     }
 
     /**
+     * Detects failure across Netgsm WhatsApp envelope variants (`status: false`, `success: false`, top-level `error`, and Meta Graph `data.error`).
+     *
      * @param array<string, mixed> $decoded
      */
     private function isEnvelopeFailure(array $decoded): bool
     {
-        if (!array_key_exists('status', $decoded)) {
-            return false;
+        foreach (['status', 'success'] as $flagKey) {
+            if (array_key_exists($flagKey, $decoded) && $this->isFailureFlag($decoded[$flagKey])) {
+                return true;
+            }
         }
 
-        $status = $decoded['status'];
-        if (is_bool($status)) {
-            return $status === false;
+        if ($this->hasNonEmptyErrorField($decoded['error'] ?? null)) {
+            return true;
         }
-        if (is_int($status)) {
-            return $status === 0;
-        }
-        if (is_string($status)) {
-            return in_array(strtolower(trim($status)), ['false', '0', 'error', 'failed'], true);
+
+        if (is_array($decoded['data'] ?? null) && $this->hasNonEmptyErrorField($decoded['data']['error'] ?? null)) {
+            return true;
         }
 
         return false;
     }
 
-    /**
-     * @return array<string, mixed>
-     */
-    private function decodeJson(AccountConfig $account, string $content, int $statusCode, string $method, string $path): array
+    private function isFailureFlag(mixed $flag): bool
     {
-        if ($statusCode === 204 || trim($content) === '') {
-            return [];
+        if (is_bool($flag)) {
+            return $flag === false;
+        }
+        if (is_int($flag)) {
+            return $flag === 0;
+        }
+        if (is_string($flag)) {
+            return in_array(strtolower(trim($flag)), ['false', '0', 'error', 'failed'], true);
         }
 
-        try {
-            $decoded = json_decode($content, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            if ($statusCode >= 400) {
-                return ['status' => false, 'message' => mb_substr(SecretRedactor::scrubText(trim($content), $account), 0, 500, 'UTF-8')];
-            }
+        return false;
+    }
 
-            throw new TransportException(sprintf('Netgsm WhatsApp API returned invalid JSON (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode, $e);
+    private function hasNonEmptyErrorField(mixed $error): bool
+    {
+        if (is_string($error)) {
+            return trim($error) !== '';
         }
 
-        if (!is_array($decoded)) {
-            if ($statusCode >= 400) {
-                return ['status' => false, 'message' => mb_substr(SecretRedactor::scrubText(trim($content), $account), 0, 500, 'UTF-8')];
-            }
-
-            throw new TransportException(sprintf('Netgsm WhatsApp API returned unexpected JSON payload type (HTTP %d) on %s %s.', $statusCode, $method, $path), $statusCode);
-        }
-
-        return $decoded;
+        return is_array($error) && $error !== [];
     }
 
     /**
      * @param array<array-key, mixed> $decoded
+     * @param list<string>            $extraSecrets
      */
-    private function createException(AccountConfig $account, int $statusCode, array $decoded, ?RateLimitInfo $rateLimit): ApiException|AuthenticationException
-    {
-        $errorBlock = is_array($decoded['error'] ?? null) ? $decoded['error'] : [];
+    private function createException(
+        AccountConfig $account,
+        int $statusCode,
+        array $decoded,
+        ?RateLimitInfo $rateLimit,
+        #[SensitiveParameter]
+        array $extraSecrets = [],
+    ): ApiException|AuthenticationException {
+        $dataError = is_array($decoded['data'] ?? null) ? ($decoded['data']['error'] ?? null) : null;
+        $errorBlock = is_array($decoded['error'] ?? null)
+            ? $decoded['error']
+            : (is_array($dataError) ? $dataError : []);
         $nestedError = is_array($errorBlock['error'] ?? null) ? $errorBlock['error'] : $errorBlock;
         $rawCode = PayloadCaster::toNullableString($nestedError['code'] ?? ($decoded['code'] ?? null), trim: true);
 
-        if (is_string($decoded['message'] ?? null) && trim($decoded['message']) !== '') {
-            $rawMessage = trim($decoded['message']);
-        } elseif (is_string($nestedError['message'] ?? null) && trim($nestedError['message']) !== '') {
-            $rawMessage = trim($nestedError['message']);
-        } elseif (is_string($decoded['error'] ?? null) && trim($decoded['error']) !== '') {
-            $rawMessage = trim($decoded['error']);
-        } else {
-            $rawMessage = sprintf('Netgsm WhatsApp API error (HTTP %d).', $statusCode);
-        }
+        $rawMessage = PayloadCaster::toTrimmedStringOrNull($decoded['message'] ?? null)
+            ?? PayloadCaster::toTrimmedStringOrNull($nestedError['message'] ?? null)
+            ?? PayloadCaster::toTrimmedStringOrNull($decoded['error'] ?? null)
+            ?? PayloadCaster::toTrimmedStringOrNull($dataError)
+            ?? sprintf('Netgsm WhatsApp API error (HTTP %d).', $statusCode);
 
-        $message = SecretRedactor::scrubText($rawMessage, $account);
-
+        $message = SecretRedactor::scrubText($rawMessage, $account, $extraSecrets);
         $formatted = $rawCode !== null ? sprintf('[WA:%s] %s', $rawCode, $message) : $message;
         $retryAfter = $rateLimit?->retryAfterSeconds;
 
         if ($statusCode === 401) {
-            return new AuthenticationException($formatted, $statusCode, null, $rawCode, null, null, null, $message, null, null, null, [], [], $retryAfter, $rateLimit);
+            return new AuthenticationException($formatted, $statusCode, null, $rawCode ?? '401', null, null, null, $message, null, null, null, [], [], $retryAfter, $rateLimit);
         }
         if ($statusCode === 429) {
             return new RateLimitException($formatted, $statusCode, null, $rawCode, $message, null, null, [], [], false, $retryAfter, $rateLimit);
@@ -276,34 +383,54 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
     }
 
     /**
+     * Extracts 2FA PINs, authentication template OTP parameters, and presigned media URL query tokens for error scrubbing.
+     *
+     * @param array<string, mixed> $body
+     *
+     * @return list<string>
+     */
+    private function collectBodySecrets(#[SensitiveParameter] array $body): array
+    {
+        $secrets = [];
+        if (is_string($body['pin'] ?? null) && trim($body['pin']) !== '') {
+            $secrets[] = trim($body['pin']);
+        }
+
+        foreach (['image', 'document', 'audio', 'video', 'sticker'] as $mediaKey) {
+            if (is_array($body[$mediaKey] ?? null) && is_string($body[$mediaKey]['link'] ?? null)) {
+                foreach (SecretRedactor::extractUrlSecrets($body[$mediaKey]['link']) as $urlSecret) {
+                    $secrets[] = $urlSecret;
+                }
+            }
+        }
+
+        if (is_array($body['template'] ?? null) && is_array($body['template']['components'] ?? null)) {
+            foreach ($body['template']['components'] as $component) {
+                if (!is_array($component) || !is_array($component['parameters'] ?? null)) {
+                    continue;
+                }
+                foreach ($component['parameters'] as $param) {
+                    if (is_array($param) && is_string($param['text'] ?? null)) {
+                        $trimmedParam = trim($param['text']);
+                        if (strlen($trimmedParam) >= 4) {
+                            $secrets[] = $trimmedParam;
+                        }
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($secrets));
+    }
+
+    /**
      * @param array<string, mixed> $decoded
      */
     private function extractMessageId(array $decoded): ?string
     {
         $data = $decoded['data'] ?? null;
-        if (!is_array($data)) {
-            return null;
-        }
 
-        $directId = PayloadCaster::toNullableString($data['id'] ?? null, trim: true);
-        if ($directId !== null) {
-            return $directId;
-        }
-
-        $messages = $data['messages'] ?? null;
-        if (is_array($messages) && is_array($messages[0] ?? null)) {
-            $firstId = PayloadCaster::toNullableString($messages[0]['id'] ?? null, trim: true);
-            if ($firstId !== null) {
-                return $firstId;
-            }
-        }
-
-        $nestedData = $data['data'] ?? null;
-        if (is_array($nestedData) && is_array($nestedData['messages'] ?? null) && is_array($nestedData['messages'][0] ?? null)) {
-            return PayloadCaster::toNullableString($nestedData['messages'][0]['id'] ?? null, trim: true);
-        }
-
-        return null;
+        return is_array($data) ? WhatsAppMessageResponse::extractMessageIdFromData($data) : null;
     }
 
     private function recordTelemetry(
@@ -339,10 +466,5 @@ final readonly class WhatsAppHttpClient implements WhatsAppHttpClientInterface
             errorMessage: $errorMessage,
             rateLimit: $rateLimit,
         ));
-    }
-
-    private function now(): DateTimeImmutable
-    {
-        return $this->clock !== null ? $this->clock->now() : new DateTimeImmutable();
     }
 }
